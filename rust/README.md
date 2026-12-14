@@ -4,7 +4,7 @@ This workspace is the native Rust port of DeepSeek Harness. The port proceeds pa
 
 ## What runs today
 
-The ported slice opens a current-generation (format v4) JSONL Session read-only with the same validation as the TypeScript read path, and folds the `sessionStats` and `turnOutline` projections.
+The ported slice opens a format v4 JSONL Session read-only with the same validation as the TypeScript read path, migrates a format v3 Session to v4 in memory the way the TypeScript reader does on open, and folds the `sessionStats` and `turnOutline` projections.
 
 | Crate | TypeScript source | Role |
 |---|---|---|
@@ -14,8 +14,9 @@ The ported slice opens a current-generation (format v4) JSONL Session read-only 
 | `dsh-session-projection` | `packages/session/session-projection` | The `ProjectionUnit` trait and the fold that stops at the first apply error. |
 | `dsh-session-stats` | `packages/session/session-stats` | The `sessionStats` projection. |
 | `dsh-session-turn-outline` | `packages/session/session-turn-outline` | The `turnOutline` projection. |
-| `dsh-session-format-v3-to-v4` | `packages/session/session-format-v3-to-v4` | Released v4 row admission (developer data, message sources, retired syntax, system messages, tool results, fork results) and the generation-wide relationship and catalog checks. |
-| `dsh-session-persistence-jsonl` | `packages/session/session-persistence-jsonl` | Storage layout, header parsing, Zstandard frame scanning, row admission, released row decoding, torn-tail recovery, and storage identity checks. |
+| `dsh-session-format-v2-to-v3` | `packages/session/session-format-v2-to-v3` | The released v3 reader: header, structural row admission, canonical event validation, and the decoder with its recovery over released v2 row decoding. |
+| `dsh-session-format-v3-to-v4` | `packages/session/session-format-v3-to-v4` | Released v4 row admission (developer data, message sources, retired syntax, system messages, tool results, fork results), the generation-wide relationship and catalog checks, and the v3 → v4 migration stage. |
+| `dsh-session-persistence-jsonl` | `packages/session/session-persistence-jsonl` | Storage layout, header parsing, Zstandard frame scanning, row admission, released row decoding, torn-tail recovery, storage identity checks, and the in-memory v3 → v4 migration on open. |
 | `dsh-session-store` | `packages/core/session-store` | Surface replay validation and the message-projection seam. |
 | `dsh-compaction-image-offload` | `packages/compaction/compaction-image-offload` | The `image/offload` message projection. |
 | `dsh-session-data-persisted` | `packages/core/session-data-persisted` | Read-only open: closers, event validation, and surface replay over a stored log. |
@@ -34,21 +35,24 @@ The workspace requires Rust 1.82 or later. Release builds use fat LTO, one codeg
 
 ## Parity with TypeScript
 
-`bench/parity-corpus.ts` materializes every recorded `snapshots/**/session*.v4.jsonl` file as a Zstandard Session, opens each one with the TypeScript host and with the Rust binary, and compares both outcomes: accepted with identical projection views, or rejected by both. Run it from the repository root after `pnpm install` and a release build:
+`bench/parity-corpus.ts` materializes every recorded `snapshots/**/session*.v4.jsonl` file as a Zstandard Session, opens each one with the TypeScript host and with the Rust binary, and compares both outcomes: accepted with identical projection views, or rejected by both. A third argument of `3` uses the `session*.v3.jsonl` files instead, so both implementations migrate each Session on open. Run it from the repository root after `pnpm install` and a release build:
 
 ```sh
-node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> rust/target/release/dsh-session-open
+node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> rust/target/release/dsh-session-open [3|4]
 ```
 
-The current result is 393 fixtures: 372 accepted by both, 21 rejected by both, 0 mismatches.
+| Format | Fixtures | Accepted by both | Rejected by both | Mismatches |
+|---|---|---|---|---|
+| v4 | 393 | 372 | 21 | 0 |
+| v3 | 198 | 194 | 4 | 0 |
 
-`bench/parity-mutations.ts` takes the same corpus and, for each of 42 mutations, rewrites the first and the last row that the mutation applies to, then compares both outcomes on the mutated Session. The mutations cover row admission, released row decoding, event validation, surface replay, and JSON string escapes; most must be rejected and some must be accepted. An optional third argument limits the number of fixtures:
+`bench/parity-mutations.ts` takes the same corpus and, for each of 50 mutations, rewrites the first and the last row that the mutation applies to, then compares both outcomes on the mutated Session. The mutations cover row admission, released row decoding, event validation, surface replay, JSON string escapes, and the v3 → v4 transforms (plugin sources, extension content tags, wrapped tool results, deferred tool definitions); most must be rejected and some must be accepted. Optional arguments limit the number of fixtures and select the format:
 
 ```sh
-node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> rust/target/release/dsh-session-open [max-fixtures]
+node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> rust/target/release/dsh-session-open [max-fixtures|all] [3|4]
 ```
 
-The current result over all 393 fixtures is 22,921 cases with 0 mismatches.
+The 42 mutations of the v4 run over all 393 fixtures gave 22,921 cases with 0 mismatches. The 50 mutations over the first 40 v3 fixtures gave 2,495 cases with 0 mismatches.
 
 ## Benchmarks
 

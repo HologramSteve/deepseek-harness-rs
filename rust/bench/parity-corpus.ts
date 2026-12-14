@@ -1,12 +1,12 @@
 /**
  * Differential parity check between the TypeScript Session read path and the native Rust port.
- * Every recorded `session*.v4.jsonl` snapshot under `snapshots/` is materialized as a real
- * Zstandard current-generation artifact (placeholder ids and cwd bound, dense `seq` and synthetic
+ * Every recorded `session*.v<version>.jsonl` snapshot under `snapshots/` (version 4 by default, or
+ * 3 to compare the in-memory v3 → v4 migration) is materialized as a real Zstandard generation artifact (placeholder ids and cwd bound, dense `seq` and synthetic
  * `time` restored), opened read-only by the production TypeScript backend with the `sessionStats`
  * and `turnOutline` units, and by `dsh-session-open`. Outcomes must agree: both reject, or both
  * accept with identical event counts and projection views.
  *
- * Usage: node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> <dsh-session-open>
+ * Usage: node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> <dsh-session-open> [3|4]
  */
 
 import { readFile, rm } from 'node:fs/promises'
@@ -14,11 +14,14 @@ import { join, resolve } from 'node:path'
 import { globSync } from 'node:fs'
 import { materialize, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
 
-const [scratchArg, binaryArg] = process.argv.slice(2)
-if (scratchArg === undefined || binaryArg === undefined) throw new Error('usage: parity-corpus.ts <scratch-dir> <dsh-session-open>')
+const [scratchArg, binaryArg, versionArg = '4'] = process.argv.slice(2)
+if (scratchArg === undefined || binaryArg === undefined || !['3', '4'].includes(versionArg)) {
+  throw new Error('usage: parity-corpus.ts <scratch-dir> <dsh-session-open> [3|4]')
+}
+const version = Number(versionArg)
 const scratch = resolve(scratchArg)
 const repo = resolve(import.meta.dirname, '..', '..')
-const fixtures = globSync('snapshots/**/session*.v4.jsonl', { cwd: repo }).sort()
+const fixtures = globSync(`snapshots/**/session*.v${version}.jsonl`, { cwd: repo }).sort()
 await rm(scratch, { recursive: true, force: true })
 let accepted = 0
 let rejected = 0
@@ -26,7 +29,7 @@ const mismatches: string[] = []
 for (const [index, fixture] of fixtures.entries()) {
   const { id, lines } = materialize(await readFile(join(repo, fixture), 'utf8'))
   const root = join(scratch, String(index))
-  await writeArtifact(root, id, lines)
+  await writeArtifact(root, id, lines, version)
   const ts = await typescriptOutcome(root, id)
   const rust = rustOutcome(binaryArg, root, id)
   if (ts.ok !== rust.ok || (ts.ok && ts.value !== rust.value)) {

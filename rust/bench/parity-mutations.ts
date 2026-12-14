@@ -1,13 +1,14 @@
 /**
  * Mutation parity between the TypeScript Session read path and the native Rust port. Each
- * recorded `session*.v4.jsonl` snapshot is materialized as in `parity-corpus.ts`; every mutation
+ * recorded `session*.v<version>.jsonl` snapshot (version 4 by default, or 3 to exercise the
+ * in-memory v3 → v4 migration) is materialized as in `parity-corpus.ts`; every mutation
  * below that applies to it rewrites one row (the first or the last matching row) and both
  * implementations open the result. Outcomes must agree: both reject, or both accept with
  * identical projection views. Mutations cover row admission, released row decoding, and
  * generation-wide checks, plus rewrites that both must accept, including JSON string escapes
  * that `JSON.stringify` never emits.
  *
- * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures]
+ * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [3|4]
  */
 
 import { readFile, rm } from 'node:fs/promises'
@@ -266,6 +267,51 @@ const MUTATIONS: readonly Mutation[] = [
     rewrite: line => line.replace(/"source":\{"kind":"(.)/, (_, first: string) => `"source":{"kind":"\\u${first.charCodeAt(0).toString(16).padStart(4, '0')}`),
   },
   {
+    name: 'unlisted plugin source with metadata',
+    applies: row => MESSAGE_TYPES.has(row.type) && message(row) !== undefined,
+    apply: (row) => { (message(row) as Json)['source'] = { kind: 'plugin', plugin: 'vendor-plugin', note: 1 } },
+  },
+  {
+    name: 'system prompt plugin source',
+    applies: row => MESSAGE_TYPES.has(row.type) && message(row) !== undefined,
+    apply: (row) => { (message(row) as Json)['source'] = { kind: 'plugin', plugin: '@deepseek-ai/dsh-system-prompt' } },
+  },
+  {
+    name: 'unknown content block',
+    applies: row => MESSAGE_TYPES.has(row.type) && Array.isArray(message(row)?.['content']),
+    apply: (row) => { ((message(row) as Json)['content'] as unknown[]).push({ type: 'vendor-block', value: 1 }) },
+  },
+  {
+    name: 'unknown stream block type',
+    applies: row => row.type === 'assistant/message' && Array.isArray(object(row.data)?.['stream']),
+    apply: (row) => {
+      ((object(row.data) as Json)['stream'] as unknown[]).unshift({ type: 'chunk', time: 0, chunk: { type: 'block-start', index: 9, blockType: 'vendor-block' } })
+    },
+  },
+  {
+    name: 'wrapped tool result mismatched call',
+    applies: row => row.type === 'tool/result' && object((message(row)?.['content'] as unknown[] | undefined)?.[0]) !== undefined,
+    apply: (row) => { (object(((message(row) as Json)['content'] as unknown[])[0]) as Json)['toolCallId'] = 'other-call' },
+  },
+  {
+    name: 'wrapped tool result nested wrapper',
+    applies: row => row.type === 'tool/result' && Array.isArray(object((message(row)?.['content'] as unknown[] | undefined)?.[0])?.['content']),
+    apply: (row) => {
+      const wrapper = object(((message(row) as Json)['content'] as unknown[])[0]) as Json
+      ;(wrapper['content'] as unknown[]).push({ type: 'tool-result', toolCallId: 'x', content: [] })
+    },
+  },
+  {
+    name: 'wrapped tool result extension field',
+    applies: row => row.type === 'tool/result' && object((message(row)?.['content'] as unknown[] | undefined)?.[0]) !== undefined,
+    apply: (row) => { (object(((message(row) as Json)['content'] as unknown[])[0]) as Json)['note'] = 1 },
+  },
+  {
+    name: 'deferred tool definition',
+    applies: row => row.type === 'request/header' && object((object(object(row.data)?.['header'])?.['tools'] as unknown[] | undefined)?.[0]) !== undefined,
+    apply: (row) => { (object((object(object(row.data)?.['header'])?.['tools'] as unknown[])[0]) as Json)['deferLoading'] = true },
+  },
+  {
     name: 'unknown required type',
     applies: () => true,
     apply: (row) => { row.type = 'future/event' },
@@ -277,11 +323,14 @@ const MUTATIONS: readonly Mutation[] = [
   },
 ]
 
-const [scratchArg, binaryArg, limitArg] = process.argv.slice(2)
-if (scratchArg === undefined || binaryArg === undefined) throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures]')
+const [scratchArg, binaryArg, limitArg = 'all', versionArg = '4'] = process.argv.slice(2)
+if (scratchArg === undefined || binaryArg === undefined || !['3', '4'].includes(versionArg)) {
+  throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [3|4]')
+}
+const version = Number(versionArg)
 const scratch = resolve(scratchArg)
 const repo = resolve(import.meta.dirname, '..', '..')
-const fixtures = globSync('snapshots/**/session*.v4.jsonl', { cwd: repo }).sort().slice(0, limitArg === undefined ? undefined : Number(limitArg))
+const fixtures = globSync(`snapshots/**/session*.v${version}.jsonl`, { cwd: repo }).sort().slice(0, limitArg === 'all' ? undefined : Number(limitArg))
 await rm(scratch, { recursive: true, force: true })
 const counts = new Map<string, { accepted: number; rejected: number }>()
 const mismatches: string[] = []
@@ -299,7 +348,7 @@ for (const [index, fixture] of fixtures.entries()) {
       const mutated = [header as string, ...rows.slice(0, target), mutation.rewrite?.(line) ?? line, ...rows.slice(target + 1)]
       const root = join(scratch, `${index}-${cases}`)
       cases += 1
-      await writeArtifact(root, id, mutated)
+      await writeArtifact(root, id, mutated, version)
       const ts = await typescriptOutcome(root, id)
       const rust = rustOutcome(binaryArg, root, id)
       await rm(root, { recursive: true, force: true })

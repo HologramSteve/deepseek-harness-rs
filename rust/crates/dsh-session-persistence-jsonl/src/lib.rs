@@ -9,11 +9,12 @@
 //! truncates to. In a plaintext artifact the first undecodable row stops the committed prefix,
 //! and a later decodable `turn/end` row turns that recoverable tail into a read failure.
 //!
-//! This crate reads only the current generation: an older generation reports
-//! [`ReadError::MigrationNotPorted`] until the adjacent migration chain is ported.
+//! A format v3 generation is migrated to v4 in memory ([`migrate`]); a v3 parent with child
+//! artifacts and generations older than v3 report [`ReadError::MigrationNotPorted`].
 
 pub mod header;
 pub mod layout;
+pub mod migrate;
 pub mod zstd_frames;
 
 use dsh_session::{SessionEvent, SessionHeader, KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION};
@@ -37,6 +38,8 @@ pub enum ReadError {
         path: PathBuf,
         /// Its format version.
         version: u64,
+        /// The part of the migration this port lacks.
+        missing: &'static str,
     },
     /// No generation exists for the Session id.
     NotFound(String),
@@ -48,8 +51,12 @@ impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Corrupt(message) | Self::Unsupported(message) => f.write_str(message),
-            Self::MigrationNotPorted { path, version } => {
-                write!(f, "{} is format v{version}; migrating it to v{SESSION_FORMAT_VERSION} is not ported to Rust yet", path.display())
+            Self::MigrationNotPorted { path, version, missing } => {
+                write!(
+                    f,
+                    "{} is format v{version}; migrating it to v{SESSION_FORMAT_VERSION} needs {missing}, which is not ported to Rust yet",
+                    path.display()
+                )
             }
             Self::NotFound(id) => write!(f, "no JSONL session \"{id}\" exists"),
             Self::Io(error) => write!(f, "{error}"),
@@ -457,6 +464,49 @@ impl JsonlReader {
         Ok(matches.pop())
     }
 
+    /// Whether any stored artifact names `id` as the parent of a subagent child.
+    fn has_child_artifacts(&self, id: &str) -> Result<bool, ReadError> {
+        let projects = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        for project in projects {
+            let project = project?;
+            if !project.file_type()?.is_dir() {
+                continue;
+            }
+            for session in std::fs::read_dir(project.path())? {
+                let session = session?;
+                if !session.file_type()?.is_dir() {
+                    continue;
+                }
+                let Some(found) = self.latest_generation(&session.path(), self.compression)? else { continue };
+                let Some(header) = self.header_value(&found.path) else { continue };
+                let child = header.get("origin").and_then(serde_json::Value::as_str) == Some("subagent")
+                    && header.get("parentSession").and_then(serde_json::Value::as_str) == Some(id);
+                if child {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The parsed header line of an artifact, or `None` when it cannot be read.
+    fn header_value(&self, path: &Path) -> Option<serde_json::Value> {
+        let bytes = std::fs::read(path).ok()?;
+        let line = match self.compression {
+            JsonlCompression::Zstd => {
+                let scan = zstd_frames::scan_zstd_frames(&bytes).ok()?;
+                let first = scan.frames.first()?;
+                zstd_frames::decode_frame(&bytes[first.start..first.end]).ok()?
+            }
+            JsonlCompression::None => bytes[..memchr::memchr(b'\n', &bytes)?].to_vec(),
+        };
+        serde_json::from_slice(line.strip_suffix(b"\n").unwrap_or(&line)).ok()
+    }
+
     /// Open a Session for reading.
     /// @param id - Session id.
     /// @returns the validated current-generation log.
@@ -468,13 +518,31 @@ impl JsonlReader {
                 found.version
             )));
         }
-        if found.version < u64::from(SESSION_FORMAT_VERSION) {
-            return Err(ReadError::MigrationNotPorted { path: found.path, version: found.version });
-        }
         let bytes = std::fs::read(&found.path)?;
-        let log = match self.compression {
-            JsonlCompression::Zstd => read_zstd(&bytes, Recovery::Recoverable)?,
-            JsonlCompression::None => read_plain(bytes, Recovery::Recoverable)?,
+        let zstd = self.compression == JsonlCompression::Zstd;
+        let log = match found.version {
+            4 if zstd => read_zstd(&bytes, Recovery::Recoverable)?,
+            4 => read_plain(bytes, Recovery::Recoverable)?,
+            3 => {
+                if self.has_child_artifacts(id)? {
+                    let missing = "catalog completion from child artifacts";
+                    return Err(ReadError::MigrationNotPorted { path: found.path, version: found.version, missing });
+                }
+                migrate::read_v3(&bytes, zstd).map_err(|error| match error {
+                    ReadError::Unsupported(detail) => ReadError::Unsupported(format!(
+                        "{detail}; source v3 artifact remains unchanged (raw log: {})",
+                        found.path.display()
+                    )),
+                    ReadError::Corrupt(detail) => {
+                        ReadError::Corrupt(format!("session \"{id}\": stored log is corrupt: {detail} (raw log: {})", found.path.display()))
+                    }
+                    other => other,
+                })?
+            }
+            _ => {
+                let missing = "the v0 to v3 migrations";
+                return Err(ReadError::MigrationNotPorted { path: found.path, version: found.version, missing });
+            }
         };
         if log.header.id != id {
             return Err(ReadError::Corrupt(format!(

@@ -32,7 +32,7 @@ export interface Outcome {
 
 /**
  * Bind snapshot placeholders and restore dense `seq` and synthetic `time` fields.
- * @param text - recorded `session*.v4.jsonl` text.
+ * @param text - recorded `session*.v<version>.jsonl` text.
  * @returns the Session id and the header and event lines.
  */
 export function materialize(text: string): { readonly id: string; readonly lines: string[] } {
@@ -97,16 +97,17 @@ export function rustOutcome(binary: string, root: string, id: string): Outcome {
 }
 
 /**
- * Write one current-generation Zstandard artifact: the header frame, then one frame of rows.
+ * Write one Zstandard generation artifact: the header frame, then one frame of rows.
  * @param root - storage root.
  * @param id - Session id.
  * @param lines - header line followed by event rows.
+ * @param version - format version named by the generation filename.
  */
-export async function writeArtifact(root: string, id: string, lines: readonly string[]): Promise<void> {
+export async function writeArtifact(root: string, id: string, lines: readonly string[], version = 4): Promise<void> {
   const dir = join(root, projectKey(CWD), encodeSegment(id))
   await mkdir(dir, { recursive: true })
   const [header, ...rows] = lines
   const frames = [zstdCompressSync(`${header}\n`)]
   if (rows.length > 0) frames.push(zstdCompressSync(`${rows.join('\n')}\n`))
-  await writeFile(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat(frames))
+  await writeFile(join(dir, `session.v${version}.jsonl.zstd`), Buffer.concat(frames))
 }

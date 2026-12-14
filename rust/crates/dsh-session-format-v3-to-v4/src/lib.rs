@@ -12,6 +12,7 @@
 
 pub mod admission;
 pub mod developer;
+pub mod migration;
 pub mod relationships;
 mod view;
 
@@ -21,36 +22,4 @@ pub use admission::{assert_v4_message_sources, assert_v4_row_admission, decode_s
 pub use developer::assert_v4_developer_data;
 pub use relationships::assert_released_v4_relationships;
 
-/// A V4 format violation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionFormatError {
-    /// Diagnostic text.
-    pub message: String,
-    /// Whether the log uses syntax this reader refuses rather than a malformed value; the
-    /// TypeScript counterpart is `SessionFormatUnsupportedMigrationError`.
-    pub unsupported: bool,
-}
-
-impl SessionFormatError {
-    /// A malformed value.
-    /// @param message - diagnostic text.
-    /// @returns the error.
-    pub fn invalid(message: impl Into<String>) -> Self {
-        Self { message: message.into(), unsupported: false }
-    }
-
-    /// Retired or unknown syntax.
-    /// @param message - diagnostic text.
-    /// @returns the error.
-    pub fn unsupported(message: impl Into<String>) -> Self {
-        Self { message: message.into(), unsupported: true }
-    }
-}
-
-impl std::fmt::Display for SessionFormatError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for SessionFormatError {}
+pub use dsh_session::format_error::SessionFormatError;

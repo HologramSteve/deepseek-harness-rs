@@ -9,6 +9,7 @@
 use serde::Deserialize;
 use std::borrow::Cow;
 
+pub mod format_error;
 pub mod json;
 pub mod repair;
 pub mod surface;

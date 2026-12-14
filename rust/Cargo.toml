@@ -12,7 +12,7 @@ rust-version = "1.82"
 [workspace.dependencies]
 memchr = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
 sonic-rs = "0.5"
 zstd = { version = "0.13", default-features = false }
 dsh-js-text = { path = "crates/dsh-js-text" }
@@ -25,6 +25,7 @@ dsh-session-projection = { path = "crates/dsh-session-projection" }
 dsh-session-stats = { path = "crates/dsh-session-stats" }
 dsh-session-turn-outline = { path = "crates/dsh-session-turn-outline" }
 dsh-session-persistence-jsonl = { path = "crates/dsh-session-persistence-jsonl" }
+dsh-session-format-v2-to-v3 = { path = "crates/dsh-session-format-v2-to-v3" }
 dsh-session-format-v3-to-v4 = { path = "crates/dsh-session-format-v3-to-v4" }
 
 [profile.release]
