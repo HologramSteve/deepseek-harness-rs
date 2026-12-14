@@ -52,7 +52,7 @@ node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> rust/target/rele
 node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> rust/target/release/dsh-session-open [max-fixtures|all] [3|4]
 ```
 
-The 42 mutations of the v4 run over all 393 fixtures gave 22,921 cases with 0 mismatches. The 50 mutations over the first 40 v3 fixtures gave 2,495 cases with 0 mismatches.
+The 42 mutations of the v4 run over all 393 fixtures gave 22,921 cases with 0 mismatches. The 50 mutations over all 198 v3 fixtures give 13,122 cases with 0 mismatches.
 
 ## Benchmarks
 
