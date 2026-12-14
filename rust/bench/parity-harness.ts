@@ -1,0 +1,112 @@
+/**
+ * Shared pieces of the TypeScript ↔ Rust parity scripts: fixture materialization, artifact
+ * writing, and the two open-and-fold outcomes.
+ */
+
+import { execFileSync } from 'node:child_process'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import * as SessionStatsPlugin from '@deepseek-ai/dsh-session-stats'
+import * as SessionTurnOutlinePlugin from '@deepseek-ai/dsh-session-turn-outline'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import * as ImageOffloadPlugin from '@deepseek-ai/dsh-compaction-image-offload'
+import { encodeSegment, projectKey } from '../../packages/session/session-persistence-jsonl/src/format.ts'
+
+const TIME_ZERO = 1_700_000_000_000
+/** Working directory bound into every fixture. */
+export const CWD = '/work'
+
+/** Result of one open: the projection views when accepted, else the error text. */
+export interface Outcome {
+  readonly ok: boolean
+  readonly value: string
+}
+
+/**
+ * Bind snapshot placeholders and restore dense `seq` and synthetic `time` fields.
+ * @param text - recorded `session*.v4.jsonl` text.
+ * @returns the Session id and the header and event lines.
+ */
+export function materialize(text: string): { readonly id: string; readonly lines: string[] } {
+  const bound = text.replaceAll(/\{\{session:(\d+)\}\}/g, 'parity-session-$1').replaceAll('{{cwd}}', CWD)
+  const [headerLine, ...rows] = bound.split('\n').filter(line => line.length > 0)
+  const header = JSON.parse(headerLine as string) as { id: string }
+  const lines = [headerLine as string]
+  rows.forEach((row, seq) => {
+    const event = JSON.parse(row) as Record<string, unknown>
+    const { type, ...rest } = event
+    lines.push(JSON.stringify({ type, seq, time: typeof event['time'] === 'number' ? event['time'] : TIME_ZERO + seq * 1_000, ...rest }))
+  })
+  return { id: header.id, lines }
+}
+
+/**
+ * Open one Session with the production TypeScript backend and fold both projections.
+ * @param root - storage root.
+ * @param id - Session id.
+ * @returns the outcome.
+ */
+export async function typescriptOutcome(root: string, id: string): Promise<Outcome> {
+  const ctx = new Context()
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(SessionStore)
+  // Owns the message projection that restoring an `image/offload` event requires.
+  await ctx.plugin(ImageOffloadPlugin)
+  await ctx.plugin(SessionStatsPlugin)
+  await ctx.plugin(SessionTurnOutlinePlugin)
+  await ctx.plugin(JsonlSessionPersistence, { root, compression: 'zstd' })
+  try {
+    const data = await ctx.sessionData.open(brandString<SessionId>(id), { mode: 'read' })
+    const snapshot = ctx.sessionProjections.getProjections(data, ['sessionStats', 'turnOutline'])
+    const value = JSON.stringify([data.seq, snapshot.values['sessionStats'], snapshot.values['turnOutline'], snapshot.error === undefined])
+    await data.close()
+    return { ok: true, value }
+  } catch (error: unknown) {
+    return { ok: false, value: error instanceof Error ? error.message : String(error) }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}
+
+/**
+ * Open one Session with `dsh-session-open`.
+ * @param binary - path of the Rust binary.
+ * @param root - storage root.
+ * @param id - Session id.
+ * @returns the outcome.
+ */
+export function rustOutcome(binary: string, root: string, id: string): Outcome {
+  try {
+    const stdout = execFileSync(binary, [root, id], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    const report = JSON.parse(stdout) as { events: number; sessionStats: unknown; turnOutline: unknown; projectionErrors: number }
+    return { ok: true, value: JSON.stringify([report.events, report.sessionStats, report.turnOutline, report.projectionErrors === 0]) }
+  } catch (error: unknown) {
+    const stderr = (error as { stderr?: string }).stderr ?? String(error)
+    return { ok: false, value: stderr.trim() }
+  }
+}
+
+/**
+ * Write one current-generation Zstandard artifact: the header frame, then one frame of rows.
+ * @param root - storage root.
+ * @param id - Session id.
+ * @param lines - header line followed by event rows.
+ */
+export async function writeArtifact(root: string, id: string, lines: readonly string[]): Promise<void> {
+  const dir = join(root, projectKey(CWD), encodeSegment(id))
+  await mkdir(dir, { recursive: true })
+  const [header, ...rows] = lines
+  const frames = [zstdCompressSync(`${header}\n`)]
+  if (rows.length > 0) frames.push(zstdCompressSync(`${rows.join('\n')}\n`))
+  await writeFile(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat(frames))
+}

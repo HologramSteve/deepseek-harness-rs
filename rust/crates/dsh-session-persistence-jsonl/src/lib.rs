@@ -16,7 +16,9 @@ pub mod header;
 pub mod layout;
 pub mod zstd_frames;
 
-use dsh_session::{SessionEvent, SessionEventEnvelope, SessionHeader, KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION};
+use dsh_session::{SessionEvent, SessionHeader, KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION};
+use dsh_session_format_v3_to_v4::json::Js;
+use dsh_session_format_v3_to_v4::{assert_v4_row_admission, decode_seq_ranges, RowFields};
 use layout::{encode_segment, parse_generation_log_filename, JsonlCompression};
 use std::borrow::Cow;
 use std::fmt;
@@ -178,9 +180,9 @@ impl RowScanner {
         let end_byte = base + end + 1;
         self.line_number += 1;
         let line = &text[start..end];
-        let envelope = match SessionEventEnvelope::parse(line) {
-            Ok(envelope) => envelope,
-            Err(error) if error.is_syntax() || error.is_eof() => {
+        let row = match RowFields::parse(line) {
+            Ok(row) => row,
+            Err(_) => {
                 let issue = format!("corrupt session log: unparsable committed event at line {}", self.line_number);
                 if self.recovery == Recovery::Strict {
                     return Err(ReadError::Corrupt(issue));
@@ -188,51 +190,56 @@ impl RowScanner {
                 self.issue.get_or_insert(issue);
                 return Ok(());
             }
-            Err(error) => return self.reject(line, error.to_string()),
         };
         // Admission precedes recovery: a row that violates it fails the read even inside a recoverable tail.
-        if let Err(error) = dsh_session_format_v3_to_v4::assert_v4_developer_data(&envelope.event_type, envelope.data_text()) {
-            return Err(ReadError::Corrupt(format!("corrupt session log: {error}")));
+        if let Some(row) = &row {
+            assert_v4_row_admission(row).map_err(|error| match error.unsupported {
+                true => ReadError::Unsupported(error.message),
+                false => ReadError::Corrupt(format!("corrupt session log: {error}")),
+            })?;
         }
+        let is_turn_end = row.as_ref().is_some_and(|row| row.event_type.is_str("turn/end"));
         if let Some(issue) = &self.issue {
-            if envelope.event_type == "turn/end" {
+            if is_turn_end {
                 return Err(ReadError::Corrupt(issue.clone()));
             }
             return Ok(());
         }
-        let expected = self.events.len() as f64;
-        if envelope.seq != expected {
-            return self.reject(line, format!("event {} is not dense", self.events.len()));
-        }
-        if !is_safe_time(envelope.time) {
-            return self.reject(line, "event time must be a safe integer".into());
-        }
-        let ignorable = envelope.ignorable == Some(true);
-        let data = envelope.data_text().map(|raw| {
+        let decoded = match row {
+            Some(row) => decode_released_row(&row, self.events.len() as u64).map(|time| (row, time)),
+            None => Err(format!("released v2 row {} must be an object", self.line_number - 1)),
+        };
+        let (row, time) = match decoded {
+            Ok(decoded) => decoded,
+            Err(detail) => return self.reject(detail, is_turn_end),
+        };
+        let ignorable = row.ignorable.is_present();
+        let data = row.data.0.map(|raw| {
             let offset = base + (raw.as_ptr() as usize - text.as_ptr() as usize);
             (offset as u32, (offset + raw.len()) as u32)
         });
-        let event_type = match known_index(&envelope.event_type) {
+        let name = row.type_name().unwrap_or_default();
+        let event_type = match known_index(&name) {
             Some(index) => StoredType::Known(index),
-            None if ignorable => StoredType::Other(envelope.event_type.into()),
+            None if ignorable => StoredType::Other(name.into()),
             None => {
                 return Err(ReadError::Unsupported(format!(
                     "format v{SESSION_FORMAT_VERSION} contains unknown event type {:?} at seq {}",
-                    envelope.event_type,
+                    name,
                     self.events.len()
                 )))
             }
         };
         let row = ((base + start) as u32, (base + end) as u32);
-        self.events.push(StoredEvent { event_type, time: envelope.time, ignorable, data, row });
+        self.events.push(StoredEvent { event_type, time, ignorable, data, row });
         self.committed_bytes = end_byte;
         Ok(())
     }
 
     /// Record an invalid row; a `turn/end` row or strict recovery fails the read.
-    fn reject(&mut self, line: &str, detail: String) -> Result<(), ReadError> {
+    fn reject(&mut self, detail: String, is_turn_end: bool) -> Result<(), ReadError> {
         let issue = format!("corrupt session log: invalid committed event at line {}: {detail}", self.line_number);
-        if self.recovery == Recovery::Strict || row_is_turn_end(line) {
+        if self.recovery == Recovery::Strict || is_turn_end {
             return Err(ReadError::Corrupt(issue));
         }
         self.issue = Some(issue);
@@ -240,13 +247,41 @@ impl RowScanner {
     }
 }
 
-fn row_is_turn_end(line: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct TypeOnly<'a> {
-        #[serde(rename = "type", borrow)]
-        event_type: Option<Cow<'a, str>>,
+/// `decodeEvent` of the released V2 codec plus its decoder's density and end-seed checks.
+/// @param row - the parsed row.
+/// @param expected_seq - the number of events already admitted.
+/// @returns the event time, or the diagnostic for a row the decoder refuses.
+fn decode_released_row(row: &RowFields<'_>, expected_seq: u64) -> Result<f64, String> {
+    let index = expected_seq;
+    for (key, value) in [("type", row.event_type), ("seq", row.seq), ("time", row.time), ("data", row.data)] {
+        if !value.is_present() {
+            return Err(format!("released v2 row {index} lacks required field {key}"));
+        }
     }
-    sonic_rs::from_str::<TypeOnly<'_>>(line).is_ok_and(|row| row.event_type.as_deref() == Some("turn/end"))
+    if let Some(key) = &row.unexpected {
+        return Err(format!("released v2 row {index} has unexpected field {key}"));
+    }
+    if row.type_name().is_none() {
+        return Err(format!("released v2 row {index} type must be a string"));
+    }
+    let time = match row.time.js() {
+        Js::Number(time) if is_safe_time(time) => time,
+        _ => return Err(format!("released v2 row {index} time must be a safe integer")),
+    };
+    if row.ignorable.is_present() && row.ignorable.js() != Js::Bool(true) {
+        return Err(format!("released v2 row {index} ignorable must be true when present"));
+    }
+    if row.source_event_seqs.is_present() {
+        let seq = row.seq.as_count().ok_or_else(|| format!("released v2 row {index} seq must be a non-negative safe integer"))?;
+        decode_seq_ranges(row.source_event_seqs, seq).map_err(|error| error.message)?;
+    }
+    if !row.seq.js().is_number(expected_seq as f64) {
+        return Err(format!("event {expected_seq} is not dense"));
+    }
+    if row.event_type.is_str("session/end-seed") && !row.data.is_object() {
+        return Err(format!("session/end-seed {expected_seq} data must be an object"));
+    }
+    Ok(time)
 }
 
 fn into_text(bytes: Vec<u8>) -> String {
@@ -510,8 +545,15 @@ mod tests {
 
     #[test]
     fn rejects_unknown_required_types_and_sparse_seqs() {
-        let unknown = plain(&[r#"{"type":"future/event","seq":0,"time":1}"#]);
+        let unknown = plain(&[r#"{"type":"future/event","seq":0,"time":1,"data":{}}"#]);
         assert!(matches!(read_plain(unknown, Recovery::Recoverable), Err(ReadError::Unsupported(_))));
+        // The released decoder refuses a row without `data` before its type is interpreted.
+        let no_data = plain(&[r#"{"type":"future/event","seq":0,"time":1}"#]);
+        assert_eq!(read_plain(no_data, Recovery::Recoverable).unwrap().len(), 0);
+        let extra = plain(&[r#"{"type":"turn/start","seq":0,"time":1,"data":{"turn":1},"note":1}"#]);
+        assert_eq!(read_plain(extra, Recovery::Recoverable).unwrap().len(), 0);
+        let retired = plain(&["{not json", r#"{"type":"tool/code-dispatch","seq":5,"time":1,"data":{}}"#]);
+        assert!(matches!(read_plain(retired, Recovery::Recoverable), Err(ReadError::Unsupported(_))));
         let sparse = plain(&[r#"{"type":"turn/start","seq":1,"time":1,"data":{"turn":1}}"#]);
         assert_eq!(read_plain(sparse, Recovery::Recoverable).unwrap().len(), 0);
     }

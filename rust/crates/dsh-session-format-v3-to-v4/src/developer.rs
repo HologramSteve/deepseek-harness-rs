@@ -11,7 +11,7 @@ use serde::Deserialize;
 type Check = Result<(), SessionFormatError>;
 
 fn fail(message: impl Into<String>) -> Check {
-    Err(SessionFormatError(message.into()))
+    Err(SessionFormatError::invalid(message))
 }
 
 #[derive(Deserialize)]

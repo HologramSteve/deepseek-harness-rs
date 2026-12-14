@@ -8,6 +8,7 @@
 //! definition in its referenced request header. Comparisons follow JavaScript semantics: `===`
 //! on primitives, objects never strictly equal, and `Map` keys by `SameValueZero`.
 
+use crate::admission::{assert_v4_message_sources, decode_seq_ranges, native_catalog_fact};
 use crate::json::{Js, JsKey, Raw};
 use crate::SessionFormatError;
 use dsh_session::{is_known_event_type, SessionEvent, SessionHeader};
@@ -16,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 type Check<T = ()> = Result<T, SessionFormatError>;
 
 fn fail<T>(message: impl Into<String>) -> Check<T> {
-    Err(SessionFormatError(message.into()))
+    Err(SessionFormatError::invalid(message))
 }
 
 const SURFACE_TYPES: [&str; 5] = ["system/message", "user/message", "developer/message", "assistant/message", "tool/result"];
@@ -309,9 +310,11 @@ impl<'a> Relationships<'a> {
         if last < first {
             return fail(format!("{} replacement range is not on the current surface", row.event_type));
         }
-        let sources = array(row.row.field("sourceEventSeqs"), "replacement sourceEventSeqs")?;
+        let sources = row.row.field("sourceEventSeqs");
+        array(sources, "replacement sourceEventSeqs")?;
+        let sources = decode_seq_ranges(sources, row.seq)?;
         let removed: Vec<u64> = self.surface[first..=last].to_vec();
-        if removed.iter().any(|seq| !includes_number(&sources, *seq)) {
+        if removed.iter().any(|seq| !sources.contains(seq)) {
             return fail("replacement sourceEventSeqs omit a shadowed surface node");
         }
         if let Some(head) = self.protected_head {
@@ -740,10 +743,25 @@ pub fn assert_released_v4_relationships(header: &SessionHeader, events: &[Sessio
         (true, None) => return fail("format v4 seeded header disagrees with its last inherited end-seed marker"),
         (false, Some(_)) => return fail("format v4 unseeded Session contains an inherited end-seed marker"),
     };
+    let mut child_ids = HashSet::new();
+    let mut child_names = HashSet::new();
     for row in rows.iter().filter(|row| row.known) {
+        assert_v4_message_sources(row.event_type, row.data)?;
         if let Some(id) = delivery_session_id(row)? {
             if row.seq >= cut && id != header.id {
                 return fail("current-generation delivery marker names the wrong Session");
+            }
+        }
+        if row.event_type == "subagent/catalog" && row.seq >= cut {
+            let fact = native_catalog_fact(row.data)?;
+            if !child_ids.insert(fact.child_id.clone()) {
+                return fail(format!("duplicate catalog child {}", fact.child_id));
+            }
+            // Sibling names are unique by construction, so a repeated name makes name lookup ambiguous.
+            if let Some(name) = fact.name {
+                if !child_names.insert(name.clone()) {
+                    return fail(format!("duplicate catalog child name {name}"));
+                }
             }
         }
     }
@@ -780,9 +798,9 @@ mod tests {
     const TURN: [&str; 7] = [
         r#"{"type":"turn/start","seq":0,"time":0,"data":{"turn":1}}"#,
         r#"{"type":"step/start","seq":1,"time":0,"data":{"turn":1,"step":1}}"#,
-        r#"{"type":"assistant/message","seq":2,"time":0,"surfaceOp":"append","data":{"turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"tool-call","id":"c1","name":"read","arguments":"{}"}]}}}"#,
+        r#"{"type":"assistant/message","seq":2,"time":0,"surfaceOp":"append","data":{"turn":1,"step":1,"message":{"role":"assistant","source":{"kind":"llm"},"content":[{"type":"tool-call","id":"c1","name":"read","arguments":"{}"}]}}}"#,
         r#"{"type":"tool/call","seq":3,"time":0,"data":{"turn":1,"step":1,"callId":"c1","name":"read","arguments":"{}"}}"#,
-        r#"{"type":"tool/result","seq":4,"time":0,"surfaceOp":"append","data":{"turn":1,"step":1,"message":{"toolCallId":"c1"}}}"#,
+        r#"{"type":"tool/result","seq":4,"time":0,"surfaceOp":"append","data":{"turn":1,"step":1,"message":{"toolCallId":"c1","source":{"kind":"tool","callId":"c1"}}}}"#,
         r#"{"type":"step/end","seq":5,"time":0,"data":{"turn":1,"step":1}}"#,
         r#"{"type":"turn/end","seq":6,"time":0,"data":{"turn":1}}"#,
     ];
@@ -798,11 +816,11 @@ mod tests {
         unresolved.remove(4);
         assert!(check(&unresolved[..4]).is_ok());
         let ended: Vec<_> = TURN[..4].iter().copied().chain([r#"{"type":"step/end","seq":4,"time":0,"data":{"turn":1,"step":1}}"#]).collect();
-        assert!(check(&ended).unwrap_err().0.contains("unresolved tool call c1"));
+        assert!(check(&ended).unwrap_err().message.contains("unresolved tool call c1"));
         assert!(check(&[r#"{"type":"turn/start","seq":0,"time":0,"data":{"turn":2}}"#]).is_err());
         assert!(check(&[r#"{"type":"step/start","seq":0,"time":0,"data":{"turn":1,"step":1}}"#]).is_err());
         let mismatched = TURN[..3].iter().copied().chain([r#"{"type":"tool/call","seq":3,"time":0,"data":{"turn":1,"step":1,"callId":"c1","name":"write","arguments":"{}"}}"#]).collect::<Vec<_>>();
-        assert!(check(&mismatched).unwrap_err().0.contains("does not match one advertised tool call"));
+        assert!(check(&mismatched).unwrap_err().message.contains("does not match one advertised tool call"));
     }
 
     #[test]
@@ -816,8 +834,8 @@ mod tests {
             ]
         };
         assert!(check(&rows(r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":[{"name":"ping","description":"d","parameters":{}}]}}}"#)).is_ok());
-        assert!(check(&rows(r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":"{{tools}}"}}}"#)).unwrap_err().0.contains("must name exactly one tool"));
-        assert!(check(&rows(r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":[{"name":"ping","parameters":{}}]}}}"#)).unwrap_err().0.contains("complete tool definition"));
+        assert!(check(&rows(r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":"{{tools}}"}}}"#)).unwrap_err().message.contains("must name exactly one tool"));
+        assert!(check(&rows(r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":[{"name":"ping","parameters":{}}]}}}"#)).unwrap_err().message.contains("complete tool definition"));
     }
 
     #[test]
@@ -863,7 +881,7 @@ mod tests {
             r#"{"type":"session-log-deepseek/delivery-accepted","seq":1,"time":0,"data":{"sessionFormatVersion":4,"throughSeq":0,"sessionId":"other"}}"#,
         ])
         .unwrap_err()
-        .0
+        .message
         .contains("wrong Session"));
     }
 }

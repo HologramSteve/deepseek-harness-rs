@@ -1,0 +1,218 @@
+/**
+ * Mutation parity between the TypeScript Session read path and the native Rust port. Each
+ * recorded `session*.v4.jsonl` snapshot is materialized as in `parity-corpus.ts`; every mutation
+ * below that applies to it rewrites one row (the first or the last matching row) and both
+ * implementations open the result. Outcomes must agree: both reject, or both accept with
+ * identical projection views. Mutations cover row admission, released row decoding, and
+ * generation-wide checks, plus one rewrite that both must accept.
+ *
+ * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures]
+ */
+
+import { readFile, rm } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { globSync } from 'node:fs'
+import { materialize, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
+
+type Row = Record<string, unknown> & { type: string; seq: number; data?: unknown }
+type Json = Record<string, unknown>
+
+interface Mutation {
+  readonly name: string
+  /** Rows the mutation applies to. */
+  readonly applies: (row: Row) => boolean
+  /** Rewrite one row in place. */
+  readonly apply: (row: Row) => void
+}
+
+function object(value: unknown): Json | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Json : undefined
+}
+
+function message(row: Row): Json | undefined {
+  const data = object(row.data)
+  return row.type === 'user/message' ? data : object(data?.['message'])
+}
+
+/** `encodeSeqRanges` of the released V2 codec. */
+function encodeRanges(values: readonly number[]): unknown[] {
+  const output: unknown[] = []
+  for (let index = 0; index < values.length;) {
+    const start = values[index] as number
+    let end = start
+    while (index + 1 < values.length && values[index + 1] === end + 1) {
+      index += 1
+      end += 1
+    }
+    output.push(end - start >= 2 ? [start, end] : start)
+    if (end - start === 1) output.push(end)
+    index += 1
+  }
+  return output
+}
+
+const MESSAGE_TYPES = new Set(['user/message', 'system/message', 'assistant/message', 'tool/result', 'developer/message'])
+
+const MUTATIONS: readonly Mutation[] = [
+  {
+    name: 'plugin source',
+    applies: row => MESSAGE_TYPES.has(row.type) && message(row) !== undefined,
+    apply: (row) => { (message(row) as Json)['source'] = { kind: 'plugin', plugin: 'compact' } },
+  },
+  {
+    name: 'missing message source',
+    applies: row => MESSAGE_TYPES.has(row.type) && message(row) !== undefined,
+    apply: (row) => { delete (message(row) as Json)['source'] },
+  },
+  {
+    name: 'retired header.system',
+    applies: row => row.type === 'request/header' && object(object(row.data)?.['header']) !== undefined,
+    apply: (row) => { (object(object(row.data)?.['header']) as Json)['system'] = 'retired' },
+  },
+  {
+    name: 'tool-result wrapper in user content',
+    applies: row => row.type === 'user/message' && Array.isArray(object(row.data)?.['content']),
+    apply: (row) => { ((object(row.data) as Json)['content'] as unknown[]).push({ type: 'tool-result', toolCallId: 'x', content: [] }) },
+  },
+  {
+    name: 'tool-result wrapper in stream',
+    applies: row => row.type === 'assistant/message' && Array.isArray(object(row.data)?.['stream']),
+    apply: (row) => {
+      ((object(row.data) as Json)['stream'] as unknown[]).unshift({ type: 'chunk', time: 0, chunk: { type: 'block-start', index: 9, blockType: 'tool-result' } })
+    },
+  },
+  {
+    name: 'system message zero turn',
+    applies: row => row.type === 'system/message',
+    apply: (row) => { (object(row.data) as Json)['turn'] = 0 },
+  },
+  {
+    name: 'system message user role',
+    applies: row => row.type === 'system/message',
+    apply: (row) => { (message(row) as Json)['role'] = 'user' },
+  },
+  {
+    name: 'system message unknown block',
+    applies: row => row.type === 'system/message' && Array.isArray(message(row)?.['content']),
+    apply: (row) => { ((message(row) as Json)['content'] as unknown[]).push({ type: 'plugin:note', value: 1 }) },
+  },
+  {
+    name: 'tool result user role',
+    applies: row => row.type === 'tool/result',
+    apply: (row) => { (message(row) as Json)['role'] = 'user' },
+  },
+  {
+    name: 'tool result string isError',
+    applies: row => row.type === 'tool/result',
+    apply: (row) => { (message(row) as Json)['isError'] = 'yes' },
+  },
+  {
+    name: 'tool result error metadata without isError',
+    applies: row => row.type === 'tool/result' && message(row)?.['isError'] !== true,
+    apply: (row) => { (object(row.data) as Json)['error'] = { code: 'X' } },
+  },
+  {
+    name: 'tool result mismatched toolCallId',
+    applies: row => row.type === 'tool/result',
+    apply: (row) => { (message(row) as Json)['toolCallId'] = 'other-call' },
+  },
+  {
+    name: 'retired code dispatch type',
+    applies: row => row.type === 'step/start',
+    apply: (row) => { row.type = 'tool/code-dispatch' },
+  },
+  {
+    name: 'ignorable retired code dispatch',
+    applies: row => row.type === 'step/start',
+    apply: (row) => { row.type = 'tool/code-dispatch'; row['ignorable'] = true },
+  },
+  {
+    name: 'unexpected envelope field',
+    applies: () => true,
+    apply: (row) => { row['note'] = 1 },
+  },
+  {
+    name: 'missing data',
+    applies: () => true,
+    apply: (row) => { delete row.data },
+  },
+  {
+    name: 'ignorable false',
+    applies: () => true,
+    apply: (row) => { row['ignorable'] = false },
+  },
+  {
+    name: 'fractional time',
+    applies: () => true,
+    apply: (row) => { row['time'] = 1.5 },
+  },
+  {
+    name: 'string seq',
+    applies: () => true,
+    apply: (row) => { row.seq = String(row.seq) as unknown as number },
+  },
+  {
+    name: 'source range exceeding its seq',
+    applies: row => Array.isArray(row['sourceEventSeqs']),
+    apply: (row) => { row['sourceEventSeqs'] = [[0, row.seq]] },
+  },
+  {
+    name: 'range-encoded sources',
+    applies: row => Array.isArray(row['sourceEventSeqs']) && (row['sourceEventSeqs'] as unknown[]).length >= 3,
+    apply: (row) => { row['sourceEventSeqs'] = encodeRanges(row['sourceEventSeqs'] as number[]) },
+  },
+  {
+    name: 'end-seed scalar data',
+    applies: row => row.type === 'session/end-seed',
+    apply: (row) => { row.data = 1 },
+  },
+  {
+    name: 'unknown required type',
+    applies: () => true,
+    apply: (row) => { row.type = 'future/event' },
+  },
+  {
+    name: 'unknown ignorable type',
+    applies: () => true,
+    apply: (row) => { row.type = 'future/event'; row['ignorable'] = true },
+  },
+]
+
+const [scratchArg, binaryArg, limitArg] = process.argv.slice(2)
+if (scratchArg === undefined || binaryArg === undefined) throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures]')
+const scratch = resolve(scratchArg)
+const repo = resolve(import.meta.dirname, '..', '..')
+const fixtures = globSync('snapshots/**/session*.v4.jsonl', { cwd: repo }).sort().slice(0, limitArg === undefined ? undefined : Number(limitArg))
+await rm(scratch, { recursive: true, force: true })
+const counts = new Map<string, { accepted: number; rejected: number }>()
+const mismatches: string[] = []
+let cases = 0
+for (const [index, fixture] of fixtures.entries()) {
+  const { id, lines } = materialize(await readFile(join(repo, fixture), 'utf8'))
+  const [header, ...rows] = lines
+  for (const mutation of MUTATIONS) {
+    const targets = rows.flatMap((line, at) => mutation.applies(JSON.parse(line) as Row) ? [at] : [])
+    for (const target of new Set([targets[0], targets.at(-1)])) {
+      if (target === undefined) continue
+      const row = JSON.parse(rows[target] as string) as Row
+      mutation.apply(row)
+      const mutated = [header as string, ...rows.slice(0, target), JSON.stringify(row), ...rows.slice(target + 1)]
+      const root = join(scratch, `${index}-${cases}`)
+      cases += 1
+      await writeArtifact(root, id, mutated)
+      const ts = await typescriptOutcome(root, id)
+      const rust = rustOutcome(binaryArg, root, id)
+      await rm(root, { recursive: true, force: true })
+      const tally = counts.get(mutation.name) ?? { accepted: 0, rejected: 0 }
+      counts.set(mutation.name, tally)
+      if (ts.ok !== rust.ok || (ts.ok && ts.value !== rust.value)) {
+        mismatches.push(`${mutation.name} @ row ${target} of ${fixture}\n  typescript: ${ts.value.slice(0, 300)}\n  rust:       ${rust.value.slice(0, 300)}`)
+      } else if (ts.ok) tally.accepted += 1
+      else tally.rejected += 1
+    }
+  }
+}
+await rm(scratch, { recursive: true, force: true })
+process.stdout.write(`${JSON.stringify({ fixtures: fixtures.length, cases, mismatches: mismatches.length, byMutation: Object.fromEntries(counts) })}\n`)
+for (const mismatch of mismatches) process.stdout.write(`MISMATCH ${mismatch}\n`)
+process.exitCode = mismatches.length === 0 ? 0 : 1
