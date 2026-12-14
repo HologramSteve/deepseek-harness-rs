@@ -48,6 +48,8 @@ The current result is 393 fixtures: 372 accepted by both, 21 rejected by both, 0
 node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> rust/target/release/dsh-session-open [max-fixtures]
 ```
 
+The current result over all 393 fixtures is 22,921 cases with 0 mismatches.
+
 ## Benchmarks
 
 `bench/compare.ts` generates synthetic released v0 Sessions with `benchmarks/session-open/synthetic-released-v0-session.ts`, migrates each to v4 through the TypeScript store, and runs 7 fresh processes of each implementation per size, checking that the views agree:
