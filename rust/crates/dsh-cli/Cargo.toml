@@ -1,0 +1,20 @@
+[package]
+name = "dsh-cli"
+description = "Native command-line entry points for the ported Session data plane."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "dsh-session-open"
+path = "src/main.rs"
+
+[dependencies]
+dsh-js-text.workspace = true
+dsh-session.workspace = true
+dsh-session-projection.workspace = true
+dsh-session-stats.workspace = true
+dsh-session-turn-outline.workspace = true
+dsh-session-persistence-jsonl.workspace = true

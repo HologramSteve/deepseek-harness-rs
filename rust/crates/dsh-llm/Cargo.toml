@@ -1,0 +1,12 @@
+[package]
+name = "dsh-llm"
+description = "Compact Assistant stream records and first-token timing (port of the @deepseek-ai/dsh-llm assistant-stream module)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+sonic-rs.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "dsh-session-stats"
+description = "The sessionStats projection unit (port of @deepseek-ai/dsh-session-stats)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsh-js-text.workspace = true
+dsh-llm.workspace = true
+dsh-session.workspace = true
+dsh-session-projection.workspace = true
+serde.workspace = true
+sonic-rs.workspace = true
+
+[dev-dependencies]

@@ -1,0 +1,8 @@
+[package]
+name = "dsh-js-text"
+description = "JavaScript-compatible UTF-16 string helpers: whitespace classes, code-unit slicing, and JSON.stringify string output."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true

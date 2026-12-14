@@ -1,0 +1,11 @@
+[package]
+name = "dsh-session-projection"
+description = "Projection unit trait and fold driver (port of @deepseek-ai/dsh-session-projection)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsh-session.workspace = true

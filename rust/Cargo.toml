@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+rust-version = "1.82"
+
+[workspace.dependencies]
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sonic-rs = "0.5"
+zstd = { version = "0.13", default-features = false }
+dsh-js-text = { path = "crates/dsh-js-text" }
+dsh-session = { path = "crates/dsh-session" }
+dsh-llm = { path = "crates/dsh-llm" }
+dsh-session-projection = { path = "crates/dsh-session-projection" }
+dsh-session-stats = { path = "crates/dsh-session-stats" }
+dsh-session-turn-outline = { path = "crates/dsh-session-turn-outline" }
+dsh-session-persistence-jsonl = { path = "crates/dsh-session-persistence-jsonl" }
+dsh-session-format-v3-to-v4 = { path = "crates/dsh-session-format-v3-to-v4" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
