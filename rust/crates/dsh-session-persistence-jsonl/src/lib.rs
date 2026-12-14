@@ -9,8 +9,8 @@
 //! truncates to. In a plaintext artifact the first undecodable row stops the committed prefix,
 //! and a later decodable `turn/end` row turns that recoverable tail into a read failure.
 //!
-//! A format v3 generation is migrated to v4 in memory ([`migrate`]); a v3 parent with child
-//! artifacts and generations older than v3 report [`ReadError::MigrationNotPorted`].
+//! A format v2 or v3 generation is migrated to v4 in memory ([`migrate`]); a v2 or v3 parent with
+//! child artifacts and generations older than v2 report [`ReadError::MigrationNotPorted`].
 
 pub mod header;
 pub mod layout;
@@ -523,14 +523,21 @@ impl JsonlReader {
         let log = match found.version {
             4 if zstd => read_zstd(&bytes, Recovery::Recoverable)?,
             4 => read_plain(bytes, Recovery::Recoverable)?,
-            3 => {
+            version @ (2 | 3) => {
+                self.assert_source_identity(&found, id).map_err(|error| match error {
+                    ReadError::Corrupt(detail) => ReadError::Corrupt(format!(
+                        "session \"{id}\": stored log is corrupt: Error: {detail} (raw log: {})",
+                        found.path.display()
+                    )),
+                    other => other,
+                })?;
                 if self.has_child_artifacts(id)? {
                     let missing = "catalog completion from child artifacts";
                     return Err(ReadError::MigrationNotPorted { path: found.path, version: found.version, missing });
                 }
-                migrate::read_v3(&bytes, zstd).map_err(|error| match error {
+                migrate::read_migrating(&bytes, zstd, version as u32).map_err(|error| match error {
                     ReadError::Unsupported(detail) => ReadError::Unsupported(format!(
-                        "{detail}; source v3 artifact remains unchanged (raw log: {})",
+                        "{detail}; source v{version} artifact remains unchanged (raw log: {})",
                         found.path.display()
                     )),
                     ReadError::Corrupt(detail) => {
@@ -540,27 +547,44 @@ impl JsonlReader {
                 })?
             }
             _ => {
-                let missing = "the v0 to v3 migrations";
+                let missing = "the v0 to v2 migrations";
                 return Err(ReadError::MigrationNotPorted { path: found.path, version: found.version, missing });
             }
         };
-        if log.header.id != id {
+        self.assert_stored_identity(&found, id, &log.header.id, log.header.cwd.as_deref())?;
+        Ok(log)
+    }
+
+    /// `assertStoredIdentity`: the header id and cwd must name the selected generation path.
+    fn assert_stored_identity(&self, found: &ResolvedGeneration, id: &str, header_id: &str, cwd: Option<&str>) -> Result<(), ReadError> {
+        if header_id != id {
             return Err(ReadError::Corrupt(format!(
-                "corrupt session log \"{}\": requested id \"{id}\" does not match header id \"{}\"",
-                found.path.display(),
-                log.header.id
+                "corrupt session log \"{}\": requested id \"{id}\" does not match header id \"{header_id}\"",
+                found.path.display()
             )));
         }
-        let expected = layout::session_dir(&self.root, log.header.cwd.as_deref(), &log.header.id)
+        let expected = layout::session_dir(&self.root, cwd, header_id)
             .map(|dir| dir.join(layout::generation_log_filename(found.version, self.compression)));
         if expected.as_deref() != Some(found.path.as_path()) && !same_file(expected.as_deref(), &found.path) {
             return Err(ReadError::Corrupt(format!(
-                "corrupt session log \"{}\": header id \"{}\" and cwd identify another path",
-                found.path.display(),
-                log.header.id
+                "corrupt session log \"{}\": header id \"{header_id}\" and cwd identify another path",
+                found.path.display()
             )));
         }
-        Ok(log)
+        Ok(())
+    }
+
+    /// `validateSourceIdentity`: a migrating generation whose header decodes must name its own
+    /// path before any row is read.
+    fn assert_source_identity(&self, found: &ResolvedGeneration, id: &str) -> Result<(), ReadError> {
+        let Some(value) = self.header_value(&found.path) else { return Ok(()) };
+        let header = match found.version {
+            2 => dsh_session_format_v2_to_v3::decode_v2_header(&value),
+            _ => dsh_session_format_v2_to_v3::decode_v3_header(&value),
+        };
+        let Ok(header) = header else { return Ok(()) };
+        let field = |key: &str| header.fields.get(key).and_then(serde_json::Value::as_str);
+        self.assert_stored_identity(found, id, field("id").unwrap_or_default(), field("cwd"))
     }
 }
 

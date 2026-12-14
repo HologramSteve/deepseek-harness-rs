@@ -11,7 +11,7 @@
 
 use crate::SessionFormatError;
 use dsh_session_format_v2_to_v3::value::{self, count, fail, js_text, object, quoted, refuse, string, Check, Object};
-use dsh_session_format_v2_to_v3::V3Header;
+use dsh_session_format_v2_to_v3::ReleasedHeader;
 use serde_json::Value;
 
 /// First-party event names understood by the released V3 reader, independent of the installed
@@ -451,7 +451,7 @@ impl V3ToV4Stage {
     /// Start a stage for one decoded V3 header.
     /// @param header - the source header.
     /// @returns the stage.
-    pub fn new(header: &V3Header) -> Self {
+    pub fn new(header: &ReleasedHeader) -> Self {
         let cut = if header.is_seeded { None } else { Some(0) };
         Self {
             source_id: string(header.fields.get("id")).unwrap_or_default().to_owned(),

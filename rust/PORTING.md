@@ -9,13 +9,13 @@ The TypeScript tree has 56 package groups, about 600 packages, and 6 apps. The p
 | `core/session` | Partial | Format version, known event types, header, envelope, event validation, surface metadata, and interrupted-turn closers in `dsh-session`. Missing: event builders, fork seeds, and live-turn recovery. |
 | `core/session-store`, `core/session-data-persisted` | Partial | Read-only open with surface replay validation and message projections. Missing: the writable store and Session data APIs. |
 | `compaction/compaction-image-offload` | Partial | The `image/offload` message projection. Missing: the compaction plugin. |
-| `session/session-persistence-jsonl` | Partial | Read-only open of v4 and v3 generations, both compressions, with recovery; v3 is migrated in memory. Missing: writer, lease, append batching, publishing a migrated generation, child catalog facts. |
+| `session/session-persistence-jsonl` | Partial | Read-only open of v4, v3, and v2 generations, both compressions, with recovery; v2 and v3 are migrated in memory. Missing: writer, lease, append batching, publishing a migrated generation, child catalog facts. |
 | `session/session-format-v3-to-v4` | Partial | Every check that reads a current-generation log, and the V3 → V4 stage. Missing: catalog completion from historical child evidence. |
-| `session/session-format-v2-to-v3` | Partial | The V3 reader: header, row admission, event validation, and decoder recovery. Missing: the V2 → V3 migration and V3 artifact restoration. |
+| `session/session-format-v2-to-v3` | Partial | The V2 and V3 readers (header, row admission, event validation, decoder recovery), the frozen released payload rules of `session-format-v0-to-v1`, and the V2 → V3 stage. Missing: `restoreReleasedV3Artifact`, which only the historical v3 catalog calls. |
 | `session/session-projection` | Partial | Fold trait and runner. Missing: registry, cache keys, `session-projection-cache`. |
 | `session/session-stats`, `session/session-turn-outline` | Ported | Views match TypeScript on all recorded sessions. |
 | `llm/llm` | Partial | Assistant-stream first-token timing only. |
-| `session` (other packages) | Not started | `session-format-v0-to-v1`, `session-format-v1-to-v2`, `session-persistence-sqlite`, `session-title*`, `session-telemetry*`, checkpoint policy. |
+| `session` (other packages) | Not started | `session-format-v0-to-v1` (apart from its frozen payload rules), `session-format-v1-to-v2`, `session-persistence-sqlite`, `session-title*`, `session-telemetry*`, checkpoint policy. |
 | `core` (other packages) | Not started | `agent-loop`, `agent`, tool registries, system prompt. |
 | `llm` (other packages), `context`, `compaction` | Not started | Provider clients and request assembly. |
 | `shell`, `fs`, `sandbox`, `subprocess`, `terminal`, `ssh` | Not started | Natural next targets after the loop: they gain most from native code. |
@@ -25,17 +25,17 @@ The TypeScript tree has 56 package groups, about 600 packages, and 6 apps. The p
 
 ## Not yet ported inside the Session read path
 
-The Rust open of a v4 or v3 Session runs every check of the TypeScript read path, in the same order. It still differs in these ways:
+The Rust open of a v4, v3, or v2 Session runs every check of the TypeScript read path, in the same order. It still differs in these ways:
 
-- It does not migrate v0–v2 generations; it reports them as `MigrationNotPorted`.
-- A v3 parent whose children are stored as artifacts is reported as `MigrationNotPorted`, because collecting the children's catalog facts is not ported.
-- The v3 rows are parsed with `serde_json`, which rejects unpaired UTF-16 surrogate escapes, numbers beyond the `f64` range, and nesting deeper than 128 levels; `JSON.parse` accepts all three.
+- It does not migrate v0 and v1 generations; it reports them as `MigrationNotPorted`.
+- A v2 or v3 parent whose children are stored as artifacts is reported as `MigrationNotPorted`, because collecting the children's catalog facts is not ported.
+- The v2 and v3 rows are parsed with `serde_json`, which rejects unpaired UTF-16 surrogate escapes, numbers beyond the `f64` range, and nesting deeper than 128 levels; `JSON.parse` accepts all three.
 - It opens read-only and takes no lease.
 - It installs one message projection, `image/offload`. A log that needs another projection is rejected, as it is by a TypeScript host without that plugin.
 
 ## Next steps
 
-1. Port the v0→v3 migrations and child catalog facts, so that the Rust reader accepts and rejects exactly what TypeScript does on any stored Session.
+1. Port the v0 → v1 and v1 → v2 migrations and child catalog facts, so that the Rust reader accepts and rejects exactly what TypeScript does on any stored Session.
 2. Port the JSONL writer and lease, then `session-store` and `session-data`.
 3. Port `agent-loop` with a provider client from `llm`, keeping the recorded-session snapshots as the end-to-end check.
 4. Port the tool plugins and the host, then the CLI app.

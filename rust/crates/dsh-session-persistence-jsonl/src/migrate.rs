@@ -1,18 +1,22 @@
-//! In-memory V3 → V4 migration on open.
+//! In-memory V2 → V3 → V4 migration on open.
 //!
 //! Port of `decodeStreamingMigration` and `MigratingJsonlRows` in
-//! `packages/session/session-persistence-jsonl/src/generation.ts` with the V3 catalog restore: the
-//! V3 rows are decoded by the released V3 decoder, transformed by the V3 → V4 stage, and the
-//! transformed artifact is validated by the native V4 scanner and relationships, which cover
-//! `restoreReleasedV4Artifact`. Nothing is published; the source generation stays unchanged.
+//! `packages/session/session-persistence-jsonl/src/generation.ts` with the chained migration
+//! stream of `packages/session/session-format/src/chain.ts`: the rows are decoded by the released
+//! V2 or V3 decoder, a V2 artifact passes through the V2 → V3 stage, every artifact passes through
+//! the V3 → V4 stage, and the transformed artifact is validated by the native V4 scanner and
+//! relationships, which cover `restoreReleasedV4Artifact`. Nothing is published; the source
+//! generation stays unchanged.
 
 use crate::{read_plain, zstd_frames, ReadError, Recovery, SessionLog};
-use dsh_session_format_v2_to_v3::{decode_v3_header, Recovery as V3Recovery, V3Decoder, V3Header};
+use dsh_session_format_v2_to_v3::migration::{migrate_header, V2ToV3Stage};
+use dsh_session_format_v2_to_v3::{decode_v2_header, decode_v3_header, Recovery as V3Recovery, ReleasedDecoder, ReleasedHeader};
 use dsh_session_format_v3_to_v4::migration::V3ToV4Stage;
 use dsh_session_format_v3_to_v4::SessionFormatError;
 use serde_json::Value;
 
-const MIGRATION_NAME: &str = "@deepseek-ai/dsh-session-format-v3-to-v4";
+const V2_TO_V3: &str = "@deepseek-ai/dsh-session-format-v2-to-v3";
+const V3_TO_V4: &str = "@deepseek-ai/dsh-session-format-v3-to-v4";
 
 fn format_error(error: SessionFormatError) -> ReadError {
     if error.unsupported {
@@ -23,11 +27,11 @@ fn format_error(error: SessionFormatError) -> ReadError {
 }
 
 /// `throwUnsupportedRefusal`: a stage failure refuses the migration.
-fn refusal(error: SessionFormatError) -> SessionFormatError {
+fn refusal(name: &str, from_version: u32, error: SessionFormatError) -> SessionFormatError {
     if error.unsupported {
         return error;
     }
-    SessionFormatError::unsupported(format!("{MIGRATION_NAME} refuses this format v3 Session: {}", error.message))
+    SessionFormatError::unsupported(format!("{name} refuses this format v{from_version} Session: {}", error.message))
 }
 
 /// `storedVersion` of the header line.
@@ -46,7 +50,8 @@ fn stored_version(header: &Value) -> Result<f64, ReadError> {
 /// Row parsing with the migration's recovery: after the first unparsable row, a parsed `turn/end`
 /// row fails the read and every other row is skipped without admission.
 struct MigratingRows {
-    decoder: V3Decoder,
+    decoder: ReleasedDecoder,
+    v2_stage: Option<V2ToV3Stage>,
     stage: V3ToV4Stage,
     events: Vec<Value>,
     row_index: usize,
@@ -54,9 +59,13 @@ struct MigratingRows {
 }
 
 impl MigratingRows {
-    fn new(header: &V3Header) -> Self {
+    /// @param source - the decoded source header.
+    /// @param header - the V3 header: `source` itself, or its V2 → V3 migration.
+    fn new(source: &ReleasedHeader, header: &ReleasedHeader) -> Self {
+        let v2 = source.fields.get("version").and_then(Value::as_u64) == Some(2);
         Self {
-            decoder: V3Decoder::new(header, V3Recovery::Recoverable),
+            decoder: ReleasedDecoder::new(source, V3Recovery::Recoverable),
+            v2_stage: v2.then(|| V2ToV3Stage::new(source)),
             stage: V3ToV4Stage::new(header),
             events: Vec::new(),
             row_index: 0,
@@ -90,17 +99,31 @@ impl MigratingRows {
             }
             return Ok(());
         }
-        let (stage, events) = (&mut self.stage, &mut self.events);
+        let (v2_stage, stage, events) = (&mut self.v2_stage, &mut self.stage, &mut self.events);
         self.decoder
-            .decode_row(row, &mut |event| stage.transform_event(event, &mut |target| events.push(target)).map_err(refusal))
+            .decode_row(row, &mut |event| {
+                let mut to_v4 = |event: Value| {
+                    stage.transform_event(event, &mut |target| events.push(target)).map_err(|error| refusal(V3_TO_V4, 3, error))
+                };
+                match v2_stage {
+                    Some(v2_stage) => v2_stage.transform_event(event, &mut to_v4).map_err(|error| refusal(V2_TO_V3, 2, error)),
+                    None => to_v4(event),
+                }
+            })
             .map_err(format_error)
     }
 
-    fn finish(self, header: &V3Header) -> Result<String, ReadError> {
+    fn finish(self, header: &ReleasedHeader) -> Result<String, ReadError> {
         self.decoder.finish().map_err(format_error)?;
-        let cut = self.stage.finish().map_err(|error| format_error(refusal(error)))?;
+        if let Some(v2_stage) = &self.v2_stage {
+            let cut = v2_stage.finish().map_err(|error| format_error(refusal(V2_TO_V3, 2, error)))?;
+            if v2_stage.header_inherited_event_count().is_some_and(|predeclared| predeclared != cut) {
+                return Err(ReadError::Corrupt(format!("SessionFormatError: {V2_TO_V3} changed its predeclared inherited cut")));
+            }
+        }
+        let cut = self.stage.finish().map_err(|error| format_error(refusal(V3_TO_V4, 3, error)))?;
         if !header.is_seeded && cut != 0 {
-            return Err(ReadError::Corrupt(format!("SessionFormatError: {MIGRATION_NAME} changed its predeclared inherited cut")));
+            return Err(ReadError::Corrupt(format!("SessionFormatError: {V3_TO_V4} changed its predeclared inherited cut")));
         }
         let mut physical = serde_json::Map::new();
         physical.insert("type".into(), Value::from("session"));
@@ -117,24 +140,35 @@ impl MigratingRows {
     }
 }
 
-fn start(header_line: &[u8]) -> Result<(V3Header, MigratingRows), ReadError> {
+/// Decode the header line of a `source_version` artifact.
+/// @returns the V3 header and the rows consumer.
+fn start(header_line: &[u8], source_version: u32) -> Result<(ReleasedHeader, MigratingRows), ReadError> {
     let text = String::from_utf8_lossy(header_line);
     let value: Value =
         serde_json::from_str(&text).map_err(|_| ReadError::Corrupt("corrupt session log: header line is not valid JSON".into()))?;
     let version = stored_version(&value)?;
-    if version != 3.0 {
-        return Err(ReadError::Corrupt(format!("resolved JSONL source filename identifies v3, but its header identifies v{version}")));
+    if version != f64::from(source_version) {
+        return Err(ReadError::Corrupt(format!(
+            "resolved JSONL source filename identifies v{source_version}, but its header identifies v{version}"
+        )));
+    }
+    if source_version == 2 {
+        let source = decode_v2_header(&value).map_err(format_error)?;
+        let header = migrate_header(&source);
+        let rows = MigratingRows::new(&source, &header);
+        return Ok((header, rows));
     }
     let header = decode_v3_header(&value).map_err(format_error)?;
-    let rows = MigratingRows::new(&header);
+    let rows = MigratingRows::new(&header, &header);
     Ok((header, rows))
 }
 
-/// Migrate a V3 artifact to the logical V4 log it restores to.
-/// @param bytes - the V3 artifact.
+/// Migrate a V2 or V3 artifact to the logical V4 log it restores to.
+/// @param bytes - the artifact.
 /// @param zstd - whether the artifact is Zstandard-framed.
+/// @param source_version - the format version its filename names: 2 or 3.
 /// @returns the transformed log, validated as V4.
-pub fn read_v3(bytes: &[u8], zstd: bool) -> Result<SessionLog, ReadError> {
+pub fn read_migrating(bytes: &[u8], zstd: bool, source_version: u32) -> Result<SessionLog, ReadError> {
     let (header, rows) = if zstd {
         let scan = zstd_frames::scan_zstd_frames(bytes)?;
         let Some(first) = scan.frames.first() else {
@@ -144,7 +178,7 @@ pub fn read_v3(bytes: &[u8], zstd: bool) -> Result<SessionLog, ReadError> {
         if header_plain.is_empty() || memchr::memchr(b'\n', &header_plain) != Some(header_plain.len() - 1) {
             return Err(ReadError::Corrupt("corrupt Zstandard session log: first frame is not exactly one header line".into()));
         }
-        let (header, mut rows) = start(&header_plain[..header_plain.len() - 1])?;
+        let (header, mut rows) = start(&header_plain[..header_plain.len() - 1], source_version)?;
         let body_end = scan.frames.last().map_or(first.end, |frame| frame.end);
         let mut plain = Vec::new();
         if body_end > first.end {
@@ -159,14 +193,14 @@ pub fn read_v3(bytes: &[u8], zstd: bool) -> Result<SessionLog, ReadError> {
         (header, rows)
     } else {
         let header_end = memchr::memchr(b'\n', bytes).ok_or_else(|| ReadError::Corrupt("empty or header-less session log".into()))?;
-        let (header, mut rows) = start(&bytes[..header_end])?;
+        let (header, mut rows) = start(&bytes[..header_end], source_version)?;
         rows.write(&bytes[header_end + 1..])?;
         (header, rows)
     };
     let text = rows.finish(&header)?;
     read_plain(text.into_bytes(), Recovery::Strict).map_err(|error| match error {
         ReadError::Corrupt(detail) | ReadError::Unsupported(detail) => {
-            ReadError::Unsupported(format!("Session migration from v3 to v4 refuses the transformed artifact: {detail}"))
+            ReadError::Unsupported(format!("Session migration from v{source_version} to v4 refuses the transformed artifact: {detail}"))
         }
         other => other,
     })
@@ -192,9 +226,31 @@ mod tests {
         r#"{"type":"turn/end","seq":1,"time":2,"data":{"turn":1,"reason":{"kind":"done"}}}"#,
     ];
 
+    fn read_v3_bytes(bytes: &[u8], zstd: bool) -> Result<SessionLog, ReadError> {
+        read_migrating(bytes, zstd, 3)
+    }
+
+    #[test]
+    fn migrates_a_plain_v2_log_with_system_heads() {
+        let header = HEADER.replace(r#""version":3"#, r#""version":2"#);
+        let rows = [
+            r#"{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}"#,
+            r#"{"type":"step/start","seq":1,"time":2,"data":{"turn":1,"step":1}}"#,
+            r#"{"type":"request/header","seq":2,"time":3,"data":{"header":{"config":{"provider":"p","model":"m"},"system":"s"},"reason":"initial"}}"#,
+            r#"{"type":"step/end","seq":3,"time":4,"data":{"turn":1,"step":1}}"#,
+            r#"{"type":"turn/end","seq":4,"time":5,"data":{"turn":1,"reason":{"kind":"done"}}}"#,
+        ];
+        let text = format!("{header}\n{}\n", rows.join("\n"));
+        let log = read_migrating(text.as_bytes(), false, 2).unwrap();
+        assert_eq!(log.header().version, 4);
+        assert_eq!(log.len(), 7);
+        let misnamed = read_migrating(text.as_bytes(), false, 3).unwrap_err();
+        assert!(misnamed.to_string().contains("filename identifies v3, but its header identifies v2"), "{misnamed}");
+    }
+
     #[test]
     fn migrates_a_plain_v3_log_in_memory() {
-        let log = read_v3(&plain(&TURN), false).unwrap();
+        let log = read_v3_bytes(&plain(&TURN), false).unwrap();
         assert_eq!(log.len(), 2);
         assert_eq!(log.header().version, 4);
     }
@@ -205,19 +261,19 @@ mod tests {
         bytes.extend(zstd::stream::encode_all(format!("{}\n", TURN[0]).as_bytes(), 3).unwrap());
         let torn = zstd::stream::encode_all(format!("{}\n", TURN[1]).as_bytes(), 3).unwrap();
         bytes.extend(&torn[..torn.len() - 2]);
-        let log = read_v3(&bytes, true).unwrap();
+        let log = read_v3_bytes(&bytes, true).unwrap();
         assert!(!log.is_empty());
     }
 
     #[test]
     fn a_turn_end_after_an_unparsable_row_fails() {
-        assert!(matches!(read_v3(&plain(&["{not json", TURN[1]]), false), Err(ReadError::Corrupt(_))));
-        assert_eq!(read_v3(&plain(&["{not json", TURN[0]]), false).unwrap().len(), 0);
+        assert!(matches!(read_v3_bytes(&plain(&["{not json", TURN[1]]), false), Err(ReadError::Corrupt(_))));
+        assert_eq!(read_v3_bytes(&plain(&["{not json", TURN[0]]), false).unwrap().len(), 0);
     }
 
     #[test]
     fn stage_failures_refuse_the_migration() {
         let unknown = r#"{"type":"vendor/thing","seq":0,"time":1,"data":{}}"#;
-        assert!(matches!(read_v3(&plain(&[unknown]), false), Err(ReadError::Unsupported(_))));
+        assert!(matches!(read_v3_bytes(&plain(&[unknown]), false), Err(ReadError::Unsupported(_))));
     }
 }

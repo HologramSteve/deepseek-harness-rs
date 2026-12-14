@@ -31,21 +31,35 @@ export interface Outcome {
 }
 
 /**
- * Bind snapshot placeholders and restore dense `seq` and synthetic `time` fields.
+ * Bind snapshot placeholders and restore dense `seq` and synthetic `time` fields. Released v2 and
+ * v3 request headers require tool schemas, so for those generations a `{{tools}}` placeholder is
+ * dropped and a list of tool names becomes empty schemas, as in the v3 → v4 corpus test.
  * @param text - recorded `session*.v<version>.jsonl` text.
+ * @param version - format version of the recording.
  * @returns the Session id and the header and event lines.
  */
-export function materialize(text: string): { readonly id: string; readonly lines: string[] } {
+export function materialize(text: string, version = 4): { readonly id: string; readonly lines: string[] } {
   const bound = text.replaceAll(/\{\{session:(\d+)\}\}/g, 'parity-session-$1').replaceAll('{{cwd}}', CWD)
   const [headerLine, ...rows] = bound.split('\n').filter(line => line.length > 0)
   const header = JSON.parse(headerLine as string) as { id: string }
   const lines = [headerLine as string]
   rows.forEach((row, seq) => {
     const event = JSON.parse(row) as Record<string, unknown>
+    if (version < 4) bindRequestTools(event)
     const { type, ...rest } = event
     lines.push(JSON.stringify({ type, seq, time: typeof event['time'] === 'number' ? event['time'] : TIME_ZERO + seq * 1_000, ...rest }))
   })
   return { id: header.id, lines }
+}
+
+function bindRequestTools(event: Record<string, unknown>): void {
+  const data = event['data'] as Record<string, unknown> | undefined
+  const header = data?.['header'] as Record<string, unknown> | undefined
+  if (event['type'] !== 'request/header' || typeof header !== 'object' || header === null) return
+  if (header['tools'] === '{{tools}}') delete header['tools']
+  else if (Array.isArray(header['tools']) && header['tools'].every(tool => typeof tool === 'string')) {
+    header['tools'] = header['tools'].map((name: string) => ({ name, description: '', parameters: {} }))
+  }
 }
 
 /**

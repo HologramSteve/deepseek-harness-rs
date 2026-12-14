@@ -6,7 +6,7 @@
  * and `turnOutline` units, and by `dsh-session-open`. Outcomes must agree: both reject, or both
  * accept with identical event counts and projection views.
  *
- * Usage: node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> <dsh-session-open> [3|4]
+ * Usage: node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> <dsh-session-open> [2|3|4]
  */
 
 import { readFile, rm } from 'node:fs/promises'
@@ -15,8 +15,8 @@ import { globSync } from 'node:fs'
 import { materialize, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
 
 const [scratchArg, binaryArg, versionArg = '4'] = process.argv.slice(2)
-if (scratchArg === undefined || binaryArg === undefined || !['3', '4'].includes(versionArg)) {
-  throw new Error('usage: parity-corpus.ts <scratch-dir> <dsh-session-open> [3|4]')
+if (scratchArg === undefined || binaryArg === undefined || !['2', '3', '4'].includes(versionArg)) {
+  throw new Error('usage: parity-corpus.ts <scratch-dir> <dsh-session-open> [2|3|4]')
 }
 const version = Number(versionArg)
 const scratch = resolve(scratchArg)
@@ -27,7 +27,7 @@ let accepted = 0
 let rejected = 0
 const mismatches: string[] = []
 for (const [index, fixture] of fixtures.entries()) {
-  const { id, lines } = materialize(await readFile(join(repo, fixture), 'utf8'))
+  const { id, lines } = materialize(await readFile(join(repo, fixture), 'utf8'), version)
   const root = join(scratch, String(index))
   await writeArtifact(root, id, lines, version)
   const ts = await typescriptOutcome(root, id)

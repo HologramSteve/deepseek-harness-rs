@@ -3,10 +3,13 @@
 //! Port of the read side of `packages/session/session-format-v2-to-v3`: the V3 physical header
 //! (`releasedV3SessionFormatCodec.decodeHeader` over the released V2 header codec), structural row
 //! admission (`assertV3RowAdmission`), canonical event validation (`assertV3Event`), and the V3
-//! decoder with its recovery policy over the released V2 row decoder. The V2 → V3 migration and
-//! V3 artifact restoration are not ported: a V3 log is read only to migrate it to V4.
+//! decoder with its recovery policy over the released V2 row decoder, which also reads V2
+//! artifacts (`releasedV2SessionFormatCodec` of `session-format-v1-to-v2`). [`migration`] holds
+//! the V2 → V3 stage. V3 artifact restoration is not ported: V2 and V3 logs are read only to
+//! migrate them to V4.
 
-mod frozen;
+pub mod frozen;
+pub mod migration;
 pub mod value;
 
 use dsh_session::format_error::SessionFormatError;
@@ -16,74 +19,89 @@ use value::{count, fail, keys, object, record, refuse, safe_integer, string, Che
 /// Surface event types of the released V3 vocabulary.
 pub const SURFACE_TYPES: [&str; 4] = ["system/message", "user/message", "assistant/message", "tool/result"];
 
-/// Event types with a released V2 payload disposition: the V0 inventory without
-/// `assistant/chunk`, plus `assistant/attempt`.
-const RELEASED_V2_TYPES: [&str; 51] = [
-    "agent-preset/selected",
-    "agent/inbox/spliced",
-    "approval/asked",
-    "approval/decided",
-    "approval/policy",
-    "assistant/attempt",
-    "assistant/message",
-    "command/done",
-    "command/run",
-    "compaction/end",
-    "compaction/prune",
-    "compaction/start",
-    "compaction/summary",
-    "feedback/record",
-    "goal/change",
-    "hook/invoked",
-    "hook/result",
-    "llm/retry",
-    "llm/retry-started",
-    "model/selection",
-    "permission/preset",
-    "plan/mode",
-    "request/context",
-    "request/header",
-    "sandbox/mode",
-    "schedule/change",
-    "session-log-deepseek/delivery-accepted",
-    "session/end-seed",
-    "session/title",
-    "session/title-llm-request",
-    "step/end",
-    "step/start",
-    "subagent/descriptor",
-    "subagent/model-selection-policy",
-    "team/member",
-    "team/message/delivered",
-    "team/message/queued",
-    "team/task",
-    "todo/write",
-    "tool-workflow/agent-end",
-    "tool-workflow/agent-start",
-    "tool-workflow/run-end",
-    "tool-workflow/run-start",
-    "tool/call",
-    "tool/code-dispatch",
-    "tool/code-dispatch-start",
-    "tool/result",
-    "turn/end",
-    "turn/start",
-    "user/message",
-    "web/deepseek-search-llm-request",
-];
+/// Required and optional payload members of one released V2 event type
+/// (`RELEASED_V2_EVENT_DISPOSITIONS`).
+pub(crate) type Disposition = (&'static [&'static str], &'static [&'static str]);
+
+/// The released V2 payload disposition of an event type: the V0 inventory without
+/// `assistant/chunk`, plus `assistant/attempt`, with the V2 `assistant/message`,
+/// `session-log-deepseek/delivery-accepted`, and `session/end-seed` members.
+/// @param event_type - the event type.
+/// @returns the disposition, or `None` for an unclassified type.
+pub(crate) fn v2_disposition(event_type: &str) -> Option<Disposition> {
+    Some(match event_type {
+        "agent-preset/selected" => (&["agentPreset"], &[]),
+        "agent/inbox/spliced" => (&["target", "start", "inserted"], &["removedCount", "outcome"]),
+        "approval/asked" => (&["id", "toolName"], &["callId", "reason"]),
+        "approval/decided" => (&["id", "outcome"], &[]),
+        "approval/policy" => (&["policy"], &["source"]),
+        "assistant/attempt" => (&["turn", "step", "stream"], &[]),
+        "assistant/message" => (&["turn", "step", "message", "stream"], &["usage", "interrupted"]),
+        "command/done" => (&["commandId", "kind"], &["text", "sourceEventSeq"]),
+        "command/run" => (&["commandId", "name", "source"], &["args"]),
+        "compaction/end" => (&["compactionId", "turn"], &["sourceCommandId", "error"]),
+        "compaction/prune" => (&["shadowedRange", "shadowedSeqs", "shadowedTokenCount"], &[]),
+        "compaction/start" => (&["compactionId", "turn"], &["sourceCommandId"]),
+        "compaction/summary" => (
+            &["compactionId", "summary", "shadowedRange", "shadowedSeqs", "shadowedTokenCount", "provider", "model"],
+            &["sourceCommandId", "maxTokens", "usage", "rawOutput", "llmStreamCall"],
+        ),
+        "feedback/record" => (&["text"], &[]),
+        "goal/change" => (&["kind", "version", "operation"], &["goal", "roundsStarted", "createdAt", "updatedAt", "cleared", "clearedAt"]),
+        "hook/invoked" => (&["turn", "point", "dialect", "handlerId"], &["matcher"]),
+        "hook/result" => (&["turn", "point", "handlerId", "decision", "durationMs"], &["exitCode", "stderrSummary"]),
+        "llm/retry" => (&["retryId", "turn", "step", "provider", "mode", "policyKey", "retry", "delayMs", "failure"], &["maxRetries"]),
+        "llm/retry-started" => (&["retryId", "turn", "step", "retry"], &[]),
+        "model/selection" => (&["provider", "model"], &["reasoningEffort"]),
+        "permission/preset" => (&["preset"], &[]),
+        "plan/mode" => (&["active"], &[]),
+        "request/context" => (&["provider", "model"], &["contextWindow"]),
+        "request/header" => (&["header", "reason"], &["startsSeries"]),
+        "sandbox/mode" => (&["mode"], &["source"]),
+        "schedule/change" => (&["version", "operation"], &["schedule", "id", "acceptedAt"]),
+        "session-log-deepseek/delivery-accepted" => (&["sessionId", "throughSeq"], &["sessionFormatVersion"]),
+        "session/end-seed" => (&[], &["inherited"]),
+        "session/title" => (&["title", "messageSeqs", "source"], &[]),
+        "session/title-llm-request" => (&["titleProvider", "messageSeqs", "route", "system", "messages", "maxTokens"], &[]),
+        "step/end" => (&["turn", "step"], &[]),
+        "step/start" => (&["turn", "step"], &[]),
+        "subagent/descriptor" => {
+            (&["version", "provider"], &["mode", "label", "agentProvider", "agentModel", "agentReasoningEffort", "persona", "toolFilter"])
+        }
+        "subagent/model-selection-policy" => (&["allowedModels"], &[]),
+        "team/member" => (&["version", "teamId", "member"], &[]),
+        "team/message/delivered" => (&["version", "teamId", "messageId", "targetId"], &[]),
+        "team/message/queued" => (&["version", "teamId", "message"], &[]),
+        "team/task" => (&["version", "teamId", "task"], &[]),
+        "todo/write" => (&["todos"], &[]),
+        "tool-workflow/agent-end" => (&["runId", "seq", "outcome"], &[]),
+        "tool-workflow/agent-start" => (&["runId", "seq", "label", "childId"], &["phase"]),
+        "tool-workflow/run-end" => (&["runId", "stopReason"], &[]),
+        "tool-workflow/run-start" => (&["runId", "name"], &[]),
+        "tool/call" => (&["turn", "step", "callId", "name", "arguments"], &[]),
+        "tool/code-dispatch" => (&["rootCallId", "parentCallId", "subCallId", "name", "arguments", "isError", "content"], &[]),
+        "tool/code-dispatch-start" => (&["rootCallId", "parentCallId", "subCallId", "name", "arguments"], &[]),
+        "tool/result" => (&["turn", "step", "message"], &["error", "meta"]),
+        "turn/end" => (&["turn", "reason"], &[]),
+        "turn/start" => (&["turn"], &[]),
+        "user/message" => (&["role", "id", "content", "source"], &[]),
+        "web/deepseek-search-llm-request" => (&["endpoint", "apiVersion", "body"], &[]),
+        _ => return None,
+    })
+}
 
 fn is_surface(event_type: &str) -> bool {
     SURFACE_TYPES.contains(&event_type)
 }
 
 fn has_v2_disposition(event_type: &str) -> bool {
-    RELEASED_V2_TYPES.contains(&event_type)
+    v2_disposition(event_type).is_some()
 }
 
-/// A decoded V3 header, before promotion to V4.
+/// A decoded V2 or V3 header, before promotion to V4.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V3Header {
-    /// The logical header fields: `version` 3 and the released optional fields that are present.
+pub struct ReleasedHeader {
+    /// The logical header fields: `version` and the released optional fields that are present.
     pub fields: Object,
     /// `isSeeded`.
     pub is_seeded: bool,
@@ -93,11 +111,24 @@ pub struct V3Header {
 /// version 3.
 /// @param value - the parsed physical header line.
 /// @returns the logical header, or the violation.
-pub fn decode_v3_header(value: &Value) -> Check<V3Header> {
-    let Some(header) = value.as_object().filter(|header| value::number(header.get("version")) == Some(3.0)) else {
+pub fn decode_v3_header(value: &Value) -> Check<ReleasedHeader> {
+    if !value.as_object().is_some_and(|header| value::number(header.get("version")) == Some(3.0)) {
         return fail("expected format v3 physical Session header");
-    };
+    }
+    decode_released_header(value, 3)
+}
+
+/// `releasedV2SessionFormatCodec.decodeHeader`.
+/// @param value - the parsed physical header line.
+/// @returns the logical header, or the violation.
+pub fn decode_v2_header(value: &Value) -> Check<ReleasedHeader> {
+    decode_released_header(value, 2)
+}
+
+/// The released V2 physical header rules; `version` is the generation the header must name.
+fn decode_released_header(value: &Value, version: u32) -> Check<ReleasedHeader> {
     let label = "released v2 physical header";
+    let Some(header) = value.as_object() else { return fail(format!("{label} must be an object")) };
     let required = ["type", "version", "id", "createdAt", "isSeeded", "delegationDepth"];
     let optional = ["cwd", "parentSession", "origin", "agentPreset"];
     if let Some(missing) = required.iter().find(|key| !header.contains_key(**key)) {
@@ -106,7 +137,7 @@ pub fn decode_v3_header(value: &Value) -> Check<V3Header> {
     if let Some(unexpected) = header.keys().find(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str())) {
         return fail(format!("{label} has unexpected field {unexpected}"));
     }
-    if string(header.get("type")) != Some("session") {
+    if string(header.get("type")) != Some("session") || value::number(header.get("version")) != Some(f64::from(version)) {
         return fail("expected released v2 physical Session header");
     }
     if string(header.get("id")).is_none() {
@@ -129,13 +160,13 @@ pub fn decode_v3_header(value: &Value) -> Check<V3Header> {
         return fail("format v2 header cwd must be absolute");
     }
     let mut fields = Object::new();
-    fields.insert("version".into(), Value::from(3));
+    fields.insert("version".into(), Value::from(version));
     for key in ["id", "createdAt", "cwd", "parentSession", "isSeeded", "origin", "delegationDepth", "agentPreset"] {
         if let Some(field) = header.get(key) {
             fields.insert(key.into(), field.clone());
         }
     }
-    Ok(V3Header { fields, is_seeded })
+    Ok(ReleasedHeader { fields, is_seeded })
 }
 
 /// `assertV3EventAdmission`: refuse a required retired code-dispatch event.
@@ -166,7 +197,7 @@ fn assert_system(data: &Object) -> Check {
     }
     let mut user = message.clone();
     user.insert("role".into(), Value::from("user"));
-    frozen::plugin_user_message(&user, "user/message 0 data")
+    frozen::assert_released_payload_semantics("user/message", 0, Some(&Value::Object(user)), 3)
 }
 
 /// `assertV3StructuralRow`: structural payload rules checked even beyond a recoverable row failure.
@@ -352,11 +383,12 @@ pub enum Recovery {
     Recoverable,
 }
 
-/// The released V3 decoder: V3 admission over the released V2 row decoder, with both recovery
-/// layers. Port of `releasedV3SessionFormatCodec.createDecoder`.
+/// The released row decoder: `releasedV2SessionFormatCodec.createDecoder`, and for a V3 artifact
+/// `releasedV3SessionFormatCodec.createDecoder`, which adds V3 admission and its own recovery layer.
 #[derive(Debug)]
-pub struct V3Decoder {
+pub struct ReleasedDecoder {
     recovery: Recovery,
+    v3: bool,
     is_seeded: bool,
     row_index: usize,
     event_count: u64,
@@ -366,14 +398,15 @@ pub struct V3Decoder {
     accepted_inherited: Option<u64>,
 }
 
-impl V3Decoder {
+impl ReleasedDecoder {
     /// Start decoding the rows after a header.
-    /// @param header - the decoded header.
+    /// @param header - the decoded header; its version selects the V2 or V3 rules.
     /// @param recovery - row recovery policy.
     /// @returns the decoder.
-    pub fn new(header: &V3Header, recovery: Recovery) -> Self {
+    pub fn new(header: &ReleasedHeader, recovery: Recovery) -> Self {
         Self {
             recovery,
+            v3: value::number(header.fields.get("version")) == Some(3.0),
             is_seeded: header.is_seeded,
             row_index: 0,
             event_count: 0,
@@ -390,7 +423,9 @@ impl V3Decoder {
     /// @returns `Ok`, or the error that fails the read.
     pub fn decode_row(&mut self, mut row: Value, emit: &mut impl FnMut(Value) -> Check) -> Check {
         value::normalize(&mut row);
-        assert_v3_row_admission(&row)?;
+        if self.v3 {
+            assert_v3_row_admission(&row)?;
+        }
         let index = self.row_index;
         self.row_index += 1;
         let event = match decode_v2_event(row, index) {
@@ -425,6 +460,9 @@ impl V3Decoder {
             if data.get("inherited") == Some(&Value::Bool(true)) {
                 self.v2_inherited = Some(seq);
             }
+        }
+        if !self.v3 {
+            return emit(event);
         }
         let Value::Object(event) = event else { unreachable!("decode_v2_event returns an object") };
         assert_event_admission(&event)?;
@@ -469,7 +507,7 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
-    fn header(seeded: bool) -> V3Header {
+    fn header(seeded: bool) -> ReleasedHeader {
         decode_v3_header(&parse(&format!(
             r#"{{"type":"session","version":3,"id":"s","createdAt":1,"cwd":"/w","isSeeded":{seeded},"delegationDepth":0}}"#
         )))
@@ -477,7 +515,7 @@ mod tests {
     }
 
     fn decode(rows: &[&str], recovery: Recovery) -> Check<(Vec<Value>, u64)> {
-        let mut decoder = V3Decoder::new(&header(false), recovery);
+        let mut decoder = ReleasedDecoder::new(&header(false), recovery);
         let mut events = Vec::new();
         for row in rows {
             decoder.decode_row(parse(row), &mut |event| {

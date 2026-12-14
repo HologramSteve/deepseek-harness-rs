@@ -8,7 +8,7 @@
  * generation-wide checks, plus rewrites that both must accept, including JSON string escapes
  * that `JSON.stringify` never emits.
  *
- * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [3|4]
+ * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [2|3|4]
  */
 
 import { readFile, rm } from 'node:fs/promises'
@@ -312,6 +312,68 @@ const MUTATIONS: readonly Mutation[] = [
     apply: (row) => { (object((object(object(row.data)?.['header'])?.['tools'] as unknown[])[0]) as Json)['deferLoading'] = true },
   },
   {
+    name: 'changed request system prompt',
+    applies: row => row.type === 'request/header' && object(object(row.data)?.['header']) !== undefined,
+    apply: (row) => { (object(object(row.data)?.['header']) as Json)['system'] = 'mutated prompt' },
+  },
+  {
+    name: 'non-string request system prompt',
+    applies: row => row.type === 'request/header' && object(object(row.data)?.['header']) !== undefined,
+    apply: (row) => { (object(object(row.data)?.['header']) as Json)['system'] = 1 },
+  },
+  {
+    name: 'empty request tools and adapter defaults',
+    applies: row => row.type === 'request/header' && object(object(row.data)?.['header']) !== undefined,
+    apply: (row) => {
+      const header = object(object(row.data)?.['header']) as Json
+      header['tools'] = []
+      header['adapterDefaults'] = {}
+    },
+  },
+  {
+    name: 'code agent preset',
+    applies: row => row.type === 'agent-preset/selected',
+    apply: (row) => { (object(row.data) as Json)['agentPreset'] = 'code' },
+  },
+  {
+    name: 'code-mode plugin source',
+    applies: row => row.type === 'user/message' && object(message(row)?.['source']) !== undefined,
+    apply: (row) => { (message(row) as Json)['source'] = { kind: 'plugin', plugin: 'tools-code-mode' } },
+  },
+  {
+    name: 'unclassified message source',
+    applies: row => MESSAGE_TYPES.has(row.type) && object(message(row)?.['source']) !== undefined,
+    apply: (row) => { (object((message(row) as Json)['source']) as Json)['kind'] = 'vendor' },
+  },
+  {
+    name: 'agent-message source without relay',
+    applies: row => row.type === 'user/message' && object(message(row)?.['source']) !== undefined,
+    apply: (row) => { (message(row) as Json)['source'] = { kind: 'agent-message', form: 'direct', senderSessionId: 'x' } },
+  },
+  {
+    name: 'file content block',
+    applies: row => row.type === 'user/message' && Array.isArray(message(row)?.['content']),
+    apply: (row) => { ((message(row) as Json)['content'] as unknown[]).push({ type: 'file', attachment: { attachmentId: 'a', name: 'n', bytes: 1 } }) },
+  },
+  {
+    name: 'file content block without name',
+    applies: row => row.type === 'user/message' && Array.isArray(message(row)?.['content']),
+    apply: (row) => { ((message(row) as Json)['content'] as unknown[]).push({ type: 'file', attachment: { attachmentId: 'a', bytes: 1 } }) },
+  },
+  {
+    name: 'tool not started error',
+    applies: row => row.type === 'tool/result' && object(row.data) !== undefined,
+    apply: (row) => { (object(row.data) as Json)['error'] = { code: 'TOOL_NOT_STARTED', message: 'not started' } },
+  },
+  {
+    name: 'feedback put event',
+    applies: row => !MESSAGE_TYPES.has(row.type) && !row.type.startsWith('turn/') && !row.type.startsWith('step/'),
+    apply: (row) => {
+      row.type = 'feedback/message-put'
+      row.data = { sessionId: 's', item: { messageId: 'm', rating: 'positive', version: '1', createdAt: 1, updatedAt: 1 } }
+    },
+  },
+  {
     name: 'unknown required type',
     applies: () => true,
     apply: (row) => { row.type = 'future/event' },
@@ -324,8 +386,8 @@ const MUTATIONS: readonly Mutation[] = [
 ]
 
 const [scratchArg, binaryArg, limitArg = 'all', versionArg = '4'] = process.argv.slice(2)
-if (scratchArg === undefined || binaryArg === undefined || !['3', '4'].includes(versionArg)) {
-  throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [3|4]')
+if (scratchArg === undefined || binaryArg === undefined || !['2', '3', '4'].includes(versionArg)) {
+  throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [2|3|4]')
 }
 const version = Number(versionArg)
 const scratch = resolve(scratchArg)
@@ -336,7 +398,7 @@ const counts = new Map<string, { accepted: number; rejected: number }>()
 const mismatches: string[] = []
 let cases = 0
 for (const [index, fixture] of fixtures.entries()) {
-  const { id, lines } = materialize(await readFile(join(repo, fixture), 'utf8'))
+  const { id, lines } = materialize(await readFile(join(repo, fixture), 'utf8'), version)
   const [header, ...rows] = lines
   for (const mutation of MUTATIONS) {
     const targets = rows.flatMap((line, at) => mutation.applies(JSON.parse(line) as Row) ? [at] : [])
