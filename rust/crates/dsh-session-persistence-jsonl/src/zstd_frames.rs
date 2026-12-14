@@ -49,10 +49,7 @@ pub fn scan_zstd_frames(buffer: &[u8]) -> Result<FrameScan, ReadError> {
         let descriptor = buffer[offset];
         offset += 1;
         if descriptor & 0x18 != 0 {
-            return Err(ReadError::Corrupt(format!(
-                "corrupt Zstandard session log: reserved frame-header bit at byte {}",
-                offset - 1
-            )));
+            return Err(ReadError::Corrupt(format!("corrupt Zstandard session log: reserved frame-header bit at byte {}", offset - 1)));
         }
         let content_size_flag = descriptor >> 6;
         let single_segment = descriptor & 0x20 != 0;
@@ -78,10 +75,7 @@ pub fn scan_zstd_frames(buffer: &[u8]) -> Result<FrameScan, ReadError> {
             let block_type = (header >> 1) & 0x03;
             let block_size = (header >> 3) as usize;
             if block_type == 0x03 {
-                return Err(ReadError::Corrupt(format!(
-                    "corrupt Zstandard session log: reserved block type at byte {}",
-                    offset - 3
-                )));
+                return Err(ReadError::Corrupt(format!("corrupt Zstandard session log: reserved block type at byte {}", offset - 3)));
             }
             let payload = if block_type == 0x01 { 1 } else { block_size };
             if buffer.len() - offset < payload {
@@ -118,9 +112,7 @@ pub fn decode_frames_into(frames: &[u8], capacity_hint: usize, out: &mut Vec<u8>
     out.reserve(capacity_hint);
     let mut decoder = zstd::stream::read::Decoder::with_buffer(frames)
         .map_err(|error| ReadError::Corrupt(format!("corrupt Zstandard session log: {error}")))?;
-    decoder
-        .read_to_end(out)
-        .map_err(|error| ReadError::Corrupt(format!("corrupt Zstandard session log: {error}")))?;
+    decoder.read_to_end(out).map_err(|error| ReadError::Corrupt(format!("corrupt Zstandard session log: {error}")))?;
     Ok(())
 }
 

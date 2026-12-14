@@ -50,12 +50,23 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "dsh-cli"
 version = "0.1.0"
 dependencies = [
+ "dsh-compaction-image-offload",
  "dsh-js-text",
  "dsh-session",
+ "dsh-session-data-persisted",
  "dsh-session-persistence-jsonl",
  "dsh-session-projection",
  "dsh-session-stats",
  "dsh-session-turn-outline",
+]
+
+[[package]]
+name = "dsh-compaction-image-offload"
+version = "0.1.0"
+dependencies = [
+ "dsh-session",
+ "dsh-session-store",
+ "sonic-rs",
 ]
 
 [[package]]
@@ -74,8 +85,18 @@ dependencies = [
 name = "dsh-session"
 version = "0.1.0"
 dependencies = [
+ "dsh-js-text",
  "serde",
  "sonic-rs",
+]
+
+[[package]]
+name = "dsh-session-data-persisted"
+version = "0.1.0"
+dependencies = [
+ "dsh-session",
+ "dsh-session-persistence-jsonl",
+ "dsh-session-store",
 ]
 
 [[package]]
@@ -115,6 +136,15 @@ dependencies = [
  "dsh-llm",
  "dsh-session",
  "dsh-session-projection",
+ "serde",
+ "sonic-rs",
+]
+
+[[package]]
+name = "dsh-session-store"
+version = "0.1.0"
+dependencies = [
+ "dsh-session",
  "serde",
  "sonic-rs",
 ]

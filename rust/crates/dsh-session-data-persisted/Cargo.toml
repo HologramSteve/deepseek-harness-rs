@@ -1,0 +1,13 @@
+[package]
+name = "dsh-session-data-persisted"
+description = "Read-only Session data over JSONL persistence (port of @deepseek-ai/dsh-session-data-persisted)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsh-session.workspace = true
+dsh-session-persistence-jsonl.workspace = true
+dsh-session-store.workspace = true

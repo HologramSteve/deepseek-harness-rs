@@ -7,8 +7,12 @@
 //! parser that skips unread values without materializing them.
 
 use serde::Deserialize;
-use sonic_rs::LazyValue;
 use std::borrow::Cow;
+
+pub mod json;
+pub mod repair;
+pub mod surface;
+pub mod validation;
 
 /// Current physical Session format generation written and read by this build.
 pub const SESSION_FORMAT_VERSION: u32 = 4;
@@ -150,10 +154,16 @@ pub struct SessionEventEnvelope<'a> {
     pub time: f64,
     /// Event payload as raw JSON text; absent payloads read as `None`.
     #[serde(borrow, default)]
-    pub data: Option<LazyValue<'a>>,
+    pub data: json::Raw<'a>,
     /// Whether a reader that does not know `type` may skip the event.
     #[serde(default)]
     pub ignorable: Option<bool>,
+    /// Surface operation as raw JSON text.
+    #[serde(rename = "surfaceOp", borrow, default)]
+    pub surface_op: json::Raw<'a>,
+    /// Physical `sourceEventSeqs` as raw JSON text.
+    #[serde(rename = "sourceEventSeqs", borrow, default)]
+    pub source_event_seqs: json::Raw<'a>,
 }
 
 /// One committed Session event, borrowed from the decoded log text.
@@ -169,8 +179,53 @@ pub struct SessionEvent<'a> {
     pub data: Option<&'a str>,
     /// Whether a reader that does not know `type` may skip the event.
     pub ignorable: bool,
-    /// The complete physical row, for readers of envelope fields beyond `type`, `seq`, `time`, and `data`.
+    /// `surfaceOp` as raw JSON text, when present.
+    pub surface_op: Option<&'a str>,
+    /// `sourceEventSeqs` as raw physical JSON text, when present: members are seqs or inclusive
+    /// `[start, end]` ranges; [`decode_source_event_seqs`] expands them.
+    pub source_event_seqs: Option<&'a str>,
+    /// The complete physical row.
     pub row: &'a str,
+}
+
+/// `decodeSeqRanges` of the released V2 codec: expand a physical `sourceEventSeqs` array, whose
+/// members are seqs or inclusive `[start, end]` ranges, into the logical seq list.
+/// @param value - the physical array.
+/// @param max_entries - the event's own seq; every source precedes it.
+/// @returns the unique earlier seqs, strictly increasing when any range was used, or the error.
+pub fn decode_source_event_seqs(value: json::Raw<'_>, max_entries: u64) -> Result<Vec<u64>, String> {
+    if !value.is_array() {
+        return Err("sourceEventSeqs must be an array".into());
+    }
+    let count =
+        |value: json::Raw<'_>, subject: &str| value.as_count().ok_or_else(|| format!("{subject} must be a non-negative safe integer"));
+    let mut output: Vec<u64> = Vec::new();
+    let mut has_range = false;
+    for entry in value.elements() {
+        if !entry.is_array() {
+            output.push(count(entry, "sourceEventSeqs member")?);
+            continue;
+        }
+        let bounds = entry.elements();
+        if bounds.len() != 2 {
+            return Err("sourceEventSeqs range must be a [start, end] pair".into());
+        }
+        let start = count(bounds[0], "sourceEventSeqs range start")?;
+        let end = count(bounds[1], "sourceEventSeqs range end")?;
+        if start > end || end >= max_entries || end - start + 1 > max_entries.saturating_sub(output.len() as u64) {
+            return Err("sourceEventSeqs range exceeds its event seq".into());
+        }
+        output.extend(start..=end);
+        has_range = true;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(output.len());
+    if output.iter().any(|source| *source >= max_entries || !seen.insert(*source)) {
+        return Err("sourceEventSeqs ranges must contain unique earlier seqs".into());
+    }
+    if has_range && output.windows(2).any(|pair| pair[1] <= pair[0]) {
+        return Err("sourceEventSeqs ranges must be strictly increasing".into());
+    }
+    Ok(output)
 }
 
 impl<'a> SessionEventEnvelope<'a> {
@@ -178,16 +233,13 @@ impl<'a> SessionEventEnvelope<'a> {
     /// @param row - one JSONL record without its newline.
     /// @returns the envelope, or the decoding error for a non-object or mistyped envelope.
     pub fn parse(row: &'a str) -> Result<Self, sonic_rs::Error> {
-        sonic_rs::from_str(row)
+        json::from_str(row)
     }
 
     /// The payload's raw JSON text, borrowed from the row.
     /// @returns the payload text, or `None` when the row has no `data` field.
     pub fn data_text(&self) -> Option<&'a str> {
-        self.data.as_ref().map(|data| match data.as_raw_cow() {
-            Cow::Borrowed(text) => text,
-            Cow::Owned(_) => unreachable!("a LazyValue decoded from a &str borrows its raw text"),
-        })
+        self.data.0
     }
 
     /// Convert into an event at one log position.
@@ -196,7 +248,16 @@ impl<'a> SessionEventEnvelope<'a> {
     /// @returns the event.
     pub fn into_event(self, seq: u64, row: &'a str) -> SessionEvent<'a> {
         let data = self.data_text();
-        SessionEvent { event_type: self.event_type, seq, time: self.time, data, ignorable: self.ignorable == Some(true), row }
+        SessionEvent {
+            event_type: self.event_type,
+            seq,
+            time: self.time,
+            data,
+            ignorable: self.ignorable == Some(true),
+            surface_op: self.surface_op.0,
+            source_event_seqs: self.source_event_seqs.0,
+            row,
+        }
     }
 }
 
@@ -213,7 +274,7 @@ impl<'a> SessionEvent<'a> {
     /// Decode the payload into a consumer-owned view type.
     /// @returns the decoded payload, or the decoding error for a missing or mismatched payload.
     pub fn data_as<T: Deserialize<'a>>(&self) -> Result<T, sonic_rs::Error> {
-        sonic_rs::from_str(self.data.unwrap_or("null"))
+        json::from_str(self.data.unwrap_or("null"))
     }
 }
 

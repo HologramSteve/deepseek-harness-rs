@@ -6,8 +6,9 @@
 //! read even inside a recoverable suffix. The message-source and catalog checks run on admitted
 //! events of a complete artifact.
 
-use crate::developer::assert_v4_developer_data;
-use crate::json::{Js, Raw};
+use crate::developer::assert_developer_payload;
+use crate::json::{Js, Obj, Raw};
+use crate::view::{Member, Message, Payload};
 use crate::SessionFormatError;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use std::borrow::Cow;
@@ -80,7 +81,7 @@ impl<'a> RowFields<'a> {
     /// @param row - one JSONL record without its newline.
     /// @returns the fields, `Ok(None)` for valid JSON that is not an object, or the syntax error.
     pub fn parse(row: &'a str) -> Result<Option<Self>, sonic_rs::Error> {
-        match sonic_rs::from_str::<RowFields<'a>>(row) {
+        match crate::json::from_str::<RowFields<'a>>(row) {
             Ok(fields) => Ok(Some(fields)),
             Err(error) if error.is_syntax() || error.is_eof() => Err(error),
             // Valid JSON of another kind: `from_str::<IgnoredAny>` separates it from syntax errors.
@@ -104,19 +105,26 @@ impl<'a> RowFields<'a> {
 pub fn assert_v4_row_admission(row: &RowFields<'_>) -> Check {
     let event_type = row.type_name();
     let event_type = event_type.as_deref().unwrap_or_default();
-    assert_v4_developer_data(event_type, row.data.0)?;
-    assert_source_row_admission(event_type, row.data)?;
-    assert_retired_syntax(event_type, row)?;
-    assert_system_message_fields(event_type, row.data)?;
+    let payload = Payload::new(event_type, row.data);
+    assert_developer_payload(event_type, &payload)?;
+    assert_source_row_admission(event_type, &payload)?;
+    assert_retired_syntax(event_type, row, &payload)?;
+    if event_type == "system/message" {
+        assert_system_message_fields(&payload)?;
+    }
     if event_type == "tool/result" {
-        assert_tool_result_message(row)?;
-        assert_fork_result(row)?;
+        assert_tool_result_message(row, &payload)?;
+        assert_fork_result(row, &payload)?;
     }
     Ok(())
 }
 
 fn producer_source(message: Raw<'_>) -> Check {
-    let kind = message.field("source").field("kind").as_str();
+    source_kind(message.field("source"))
+}
+
+fn source_kind(source: Raw<'_>) -> Check {
+    let kind = source.field("kind").as_str();
     match kind.as_deref() {
         Some(kind) if !kind.is_empty() && kind != "plugin" => Ok(()),
         _ => fail("format v4 message requires a producer-owned source kind"),
@@ -124,20 +132,18 @@ fn producer_source(message: Raw<'_>) -> Check {
 }
 
 /// `assertV4SourceRowAdmission`: refuse a retired plugin source in any interpreted message slot.
-fn assert_source_row_admission(event_type: &str, data: Raw<'_>) -> Check {
-    if !data.is_object() {
+fn assert_source_row_admission(event_type: &str, payload: &Payload<'_>) -> Check {
+    let interpreted = matches!(
+        event_type,
+        "user/message" | "system/message" | "assistant/message" | "tool/result" | "agent/inbox/spliced" | "session/title-llm-request"
+    );
+    if !interpreted {
         return Ok(());
     }
-    let messages = match event_type {
-        "user/message" => vec![data],
-        "system/message" | "assistant/message" | "tool/result" => vec![data.field("message")],
-        "agent/inbox/spliced" => data.field("inserted").elements(),
-        "session/title-llm-request" => data.field("messages").elements(),
-        _ => Vec::new(),
-    };
-    for message in messages {
-        if message.field("source").field("kind").is_str("plugin") {
-            producer_source(message)?;
+    for message in &payload.messages {
+        let source = message.get("source");
+        if source.field("kind").is_str("plugin") {
+            source_kind(source)?;
         }
     }
     Ok(())
@@ -177,27 +183,24 @@ pub fn assert_v4_message_sources(event_type: &str, data: Raw<'_>) -> Check {
     }
 }
 
-fn is_tool_result_block(block: Raw<'_>) -> bool {
-    block.field("type").is_str("tool-result")
+fn is_tool_result_block(block: &Member<'_>) -> bool {
+    block.get("type").is_str("tool-result")
 }
 
-fn assert_retired_content(content: Raw<'_>, subject: &str) -> Check {
-    if content.elements().into_iter().any(is_tool_result_block) {
-        return fail(format!("{subject} must not contain a released tool-result wrapper"));
-    }
-    Ok(())
+fn retired_wrapper(event_type: &str, row: &RowFields<'_>) -> SessionFormatError {
+    let seq = row.seq.0.unwrap_or("undefined");
+    SessionFormatError::invalid(format!("format v4 {event_type} at seq {seq} content must not contain a released tool-result wrapper"))
 }
 
 /// `assertV4RetiredSyntax`: refuse retired event types, `header.system`, and tool-result wrappers
 /// in interpreted content slots.
-fn assert_retired_syntax(event_type: &str, row: &RowFields<'_>) -> Check {
+fn assert_retired_syntax(event_type: &str, row: &RowFields<'_>, payload: &Payload<'_>) -> Check {
     if matches!(event_type, "tool/code-dispatch-start" | "tool/code-dispatch") && row.ignorable.js() != Js::Bool(true) {
         return Err(SessionFormatError::unsupported(format!("format v4 rejects retired event type {event_type}")));
     }
-    let data = row.data;
     if event_type == "request/header" {
-        let header = data.field("header");
-        if !data.is_object() || !header.is_object() {
+        let header = payload.get("header");
+        if payload.data.is_none() || !header.is_object() {
             return fail("format v4 request/header requires data and header objects");
         }
         if header.field("system").is_present() {
@@ -205,41 +208,27 @@ fn assert_retired_syntax(event_type: &str, row: &RowFields<'_>) -> Check {
         }
         return Ok(());
     }
-    if !data.is_object() {
+    if payload.data.is_none() {
         return Ok(());
     }
-    let subject = format!("format v4 {event_type} at seq {} content", row.seq.0.unwrap_or("undefined"));
-    match event_type {
-        "user/message" => assert_retired_content(data.field("content"), &subject)?,
-        "developer/message" | "assistant/message" | "team/message/queued" => {
-            assert_retired_content(data.field("message").field("content"), &subject)?;
-        }
-        "agent/inbox/spliced" | "session/title-llm-request" => {
-            let key = if event_type == "agent/inbox/spliced" { "inserted" } else { "messages" };
-            for message in data.field(key).elements() {
-                assert_retired_content(message.field("content"), &subject)?;
-            }
-        }
-        "compaction/summary" => {
-            assert_retired_content(data.field("summary"), &subject)?;
-            assert_retired_content(data.field("rawOutput"), &subject)?;
-        }
-        "tool/ptc-dispatch" => assert_retired_content(data.field("content"), &subject)?,
-        _ => {}
-    }
-    if matches!(event_type, "assistant/message" | "assistant/attempt") {
-        for entry in data.field("stream").elements() {
-            if !entry.field("type").is_str("chunk") {
-                continue;
-            }
-            let chunk = entry.field("chunk");
-            let chunk_type = chunk.field("type");
-            let wrapper = (chunk_type.is_str("block-end") && is_tool_result_block(chunk.field("block")))
-                || (chunk_type.is_str("block-start") && chunk.field("blockType").is_str("tool-result"));
-            if wrapper {
-                return fail(format!("{subject} must not contain a released tool-result wrapper"));
-            }
-        }
+    let wrapped = |blocks: &[Member<'_>]| blocks.iter().any(is_tool_result_block);
+    let retired = match event_type {
+        "user/message"
+        | "developer/message"
+        | "assistant/message"
+        | "team/message/queued"
+        | "agent/inbox/spliced"
+        | "session/title-llm-request" => payload.messages.iter().any(|message| wrapped(&message.content.members)),
+        "compaction/summary" => wrapped(&Member::list(payload.get("summary"))) || wrapped(&Member::list(payload.get("rawOutput"))),
+        "tool/ptc-dispatch" => wrapped(&Member::list(payload.get("content"))),
+        _ => false,
+    };
+    let streamed = payload.chunks.iter().any(|chunk| {
+        (chunk.chunk_type.is_str("block-end") && is_tool_result_block(&chunk.block))
+            || (chunk.chunk_type.is_str("block-start") && chunk.block_type.is_str("tool-result"))
+    });
+    if retired || streamed {
+        return Err(retired_wrapper(event_type, row));
     }
     Ok(())
 }
@@ -271,56 +260,58 @@ fn positive(value: Raw<'_>, subject: &str) -> Check {
 }
 
 fn assert_system_image(value: Raw<'_>) -> Check {
-    let attachment = object(value, "system image attachment")?;
-    string(attachment.field("attachmentId"), "system image attachmentId", true)?;
-    let media_type = attachment.field("mediaType").as_str();
+    let Some(attachment) = Obj::of(value) else { return fail("format v4 system image attachment requires an object") };
+    string(attachment.get("attachmentId"), "system image attachmentId", true)?;
+    let media_type = attachment.get("mediaType").as_str();
     if !matches!(media_type.as_deref(), Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")) {
         return fail("format v4 system image requires a supported mediaType");
     }
-    count(attachment.field("bytes"), "system image bytes")?;
-    positive(attachment.field("width"), "system image width")?;
-    positive(attachment.field("height"), "system image height")?;
-    let name = attachment.field("name");
+    count(attachment.get("bytes"), "system image bytes")?;
+    positive(attachment.get("width"), "system image width")?;
+    positive(attachment.get("height"), "system image height")?;
+    let name = attachment.get("name");
     if name.is_present() {
         string(name, "system image name", false)?;
     }
-    let original = attachment.field("originalDimensions");
+    let original = attachment.get("originalDimensions");
     if original.is_present() {
-        let original = object(original, "system image originalDimensions")?;
-        positive(original.field("width"), "system image original width")?;
-        positive(original.field("height"), "system image original height")?;
+        let Some(original) = Obj::of(original) else { return fail("format v4 system image originalDimensions requires an object") };
+        positive(original.get("width"), "system image original width")?;
+        positive(original.get("height"), "system image original height")?;
     }
     Ok(())
 }
 
 /// `assertV4SystemMessageFields`: interpreted fields of a `system/message` row.
-fn assert_system_message_fields(event_type: &str, data: Raw<'_>) -> Check {
-    if event_type != "system/message" {
-        return Ok(());
+fn assert_system_message_fields(payload: &Payload<'_>) -> Check {
+    object(payload.raw, "system/message data")?;
+    positive(payload.get("turn"), "system/message turn")?;
+    positive(payload.get("step"), "system/message step")?;
+    let message = payload.message();
+    if !message.is_object() {
+        return fail("format v4 system message requires an object");
     }
-    let data = object(data, "system/message data")?;
-    positive(data.field("turn"), "system/message turn")?;
-    positive(data.field("step"), "system/message step")?;
-    let message = object(data.field("message"), "system message")?;
-    string(message.field("id"), "system message id", true)?;
-    if !message.field("role").is_str("system") {
+    string(message.get("id"), "system message id", true)?;
+    if !message.get("role").is_str("system") {
         return fail("format v4 system message requires system role");
     }
-    let content = message.field("content");
-    if !content.is_array() {
+    if !message.content.is_array {
         return fail("format v4 system message requires content array");
     }
-    for block in content.elements() {
-        let block = object(block, "system content block")?;
-        string(block.field("type"), "system content type", true)?;
-        match block.field("type").as_str().as_deref() {
-            Some("text" | "reasoning") => string(block.field("text"), "system content text", false)?,
+    for block in &message.content.members {
+        if block.obj.is_none() {
+            return fail("format v4 system content block requires an object");
+        }
+        let block_type = block.get("type");
+        string(block_type, "system content type", true)?;
+        match block_type.as_str().as_deref() {
+            Some("text" | "reasoning") => string(block.get("text"), "system content text", false)?,
             Some("tool-call") => {
-                string(block.field("id"), "system tool-call id", true)?;
-                string(block.field("name"), "system tool-call name", true)?;
-                string(block.field("arguments"), "system tool-call arguments", false)?;
+                string(block.get("id"), "system tool-call id", true)?;
+                string(block.get("name"), "system tool-call name", true)?;
+                string(block.get("arguments"), "system tool-call arguments", false)?;
             }
-            Some("image") => assert_system_image(block.field("attachment"))?,
+            Some("image") => assert_system_image(block.get("attachment"))?,
             Some("tool-result") => return fail("format v4 system content rejects retired tool-result wrappers"),
             // Content blocks are merge-extensible; only known block fields are interpreted.
             _ => {}
@@ -330,72 +321,67 @@ fn assert_system_message_fields(event_type: &str, data: Raw<'_>) -> Check {
 }
 
 /// `assertV4ToolResultMessage`: a `tool/result` row carries an exact first-class tool-role message.
-fn assert_tool_result_message(row: &RowFields<'_>) -> Check {
-    let subject = format!("format v4 tool/result at seq {}", row.seq.0.unwrap_or("undefined"));
-    let data = row.data;
-    if !data.is_object() {
-        return fail(format!("{subject} data must be an object"));
+fn assert_tool_result_message(row: &RowFields<'_>, payload: &Payload<'_>) -> Check {
+    let subject = || format!("format v4 tool/result at seq {}", row.seq.0.unwrap_or("undefined"));
+    if payload.data.is_none() {
+        return fail(format!("{} data must be an object", subject()));
     }
-    let message = data.field("message");
+    let message = payload.message();
     if !message.is_object() {
-        return fail(format!("{subject} message must be an object"));
+        return fail(format!("{} message must be an object", subject()));
     }
-    if message.field("id").as_str().is_none_or(|id| id.is_empty()) {
-        return fail(format!("{subject} requires a first-class message with a string id"));
+    if message.get("id").as_str().is_none_or(|id| id.is_empty()) {
+        return fail(format!("{} requires a first-class message with a string id", subject()));
     }
-    if !message.field("role").is_str("tool") {
-        return fail(format!("{subject} requires a tool-role message"));
+    if !message.get("role").is_str("tool") {
+        return fail(format!("{} requires a tool-role message", subject()));
     }
-    let source = message.field("source");
-    let tool_call_id = message.field("toolCallId").as_str();
-    let matches_source = tool_call_id
-        .as_deref()
-        .is_some_and(|id| !id.is_empty() && source.field("callId").as_str().as_deref() == Some(id));
+    let source = Obj::of(message.get("source")).unwrap_or_default();
+    let tool_call_id = message.get("toolCallId").as_str();
+    let matches_source = tool_call_id.as_deref().is_some_and(|id| !id.is_empty() && source.get("callId").as_str().as_deref() == Some(id));
     if !matches_source {
-        return fail(format!("{subject} requires toolCallId matching its tool source"));
+        return fail(format!("{} requires toolCallId matching its tool source", subject()));
     }
-    if !source.field("kind").is_str("tool") {
-        return fail(format!("{subject} requires a tool source"));
+    if !source.get("kind").is_str("tool") {
+        return fail(format!("{} requires a tool source", subject()));
     }
-    let content = message.field("content");
-    if !content.is_array() {
-        return fail(format!("{subject} requires array content"));
+    if !message.content.is_array {
+        return fail(format!("{} requires array content", subject()));
     }
-    if content.elements().into_iter().any(is_tool_result_block) {
-        return fail(format!("{subject} content must not contain a released tool-result wrapper"));
+    if message.content.members.iter().any(is_tool_result_block) {
+        return fail(format!("{} content must not contain a released tool-result wrapper", subject()));
     }
-    let is_error = message.field("isError").js();
+    let is_error = message.get("isError").js();
     if !matches!(is_error, Js::Undefined | Js::Bool(_)) {
-        return fail(format!("{subject} isError must be boolean when present"));
+        return fail(format!("{} isError must be boolean when present", subject()));
     }
-    if data.field("error").is_present() && is_error != Js::Bool(true) {
-        return fail(format!("{subject} carries error metadata for a non-error tool result"));
+    if payload.get("error").is_present() && is_error != Js::Bool(true) {
+        return fail(format!("{} carries error metadata for a non-error tool result", subject()));
     }
     Ok(())
 }
 
 /// `assertV4ForkResult`: a fork-generated not-started result keeps its identity and error text.
-fn assert_fork_result(row: &RowFields<'_>) -> Check {
-    let data = row.data;
-    let error = data.field("error");
-    let message = data.field("message");
-    let id = message.field("id").as_str();
-    let forked = error.field("code").is_str("TOOL_NOT_STARTED")
+fn assert_fork_result(row: &RowFields<'_>, payload: &Payload<'_>) -> Check {
+    let Some(error) = Obj::of(payload.get("error")) else { return Ok(()) };
+    let message = payload.message();
+    let id = message.get("id").as_str();
+    let forked = error.get("code").is_str("TOOL_NOT_STARTED")
         && message.is_object()
         && id.as_deref().is_some_and(|id| id.starts_with("forked-tool-result-"));
-    if !data.is_object() || !error.is_object() || !forked {
+    if payload.data.is_none() || !forked {
         return Ok(());
     }
-    if fork_result_is_valid(row, error, message, id.as_deref().unwrap_or_default()) {
+    if fork_result_is_valid(row, &error, message, id.as_deref().unwrap_or_default()) {
         Ok(())
     } else {
         fail("invalid V4 not-started fork result")
     }
 }
 
-fn fork_result_is_valid(row: &RowFields<'_>, error: Raw<'_>, message: Raw<'_>, id: &str) -> bool {
-    let source = message.field("source");
-    let Some(call_id) = source.field("callId").as_str() else { return false };
+fn fork_result_is_valid(row: &RowFields<'_>, error: &Obj<'_>, message: &Message<'_>, id: &str) -> bool {
+    let source = Obj::of(message.get("source")).unwrap_or_default();
+    let Some(call_id) = source.get("callId").as_str() else { return false };
     let prefix = format!("forked-tool-result-{call_id}-");
     let Some(suffix) = id.strip_prefix(prefix.as_str()) else { return false };
     let canonical = suffix == "0" || (!suffix.is_empty() && !suffix.starts_with('0') && suffix.bytes().all(|byte| byte.is_ascii_digit()));
@@ -406,11 +392,7 @@ fn fork_result_is_valid(row: &RowFields<'_>, error: Raw<'_>, message: Raw<'_>, i
     let operation = row.surface_op;
     let replacement = operation.field("op").is_str("replace");
     let seq = row.seq.js();
-    let position_valid = if replacement {
-        matches!(seq, Js::Number(seq) if sequence < seq)
-    } else {
-        seq.is_number(sequence)
-    };
+    let position_valid = if replacement { matches!(seq, Js::Number(seq) if sequence < seq) } else { seq.is_number(sequence) };
     let sources = row.source_event_seqs;
     let sources_valid = if replacement {
         let members = sources.elements();
@@ -418,55 +400,24 @@ fn fork_result_is_valid(row: &RowFields<'_>, error: Raw<'_>, message: Raw<'_>, i
     } else {
         !sources.is_present() && operation.is_str("append")
     };
-    let content = message.field("content").elements();
-    let text = if message.field("content").is_array() && content.len() == 1 { content[0] } else { Raw(None) };
+    let text = if message.content.is_array && message.content.members.len() == 1 { &message.content.members[0] } else { &Member::ABSENT };
     position_valid
-        && error.field("name").is_str("ToolNotStartedError")
+        && error.get("name").is_str("ToolNotStartedError")
         && sources_valid
-        && message.field("role").is_str("tool")
-        && message.field("isError").js() == Js::Bool(true)
-        && message.field("toolCallId").as_str().as_deref() == Some(call_id.as_ref())
-        && source.field("kind").is_str("tool")
-        && text.field("type").is_str("text")
-        && text.field("text").as_str().is_some()
+        && message.get("role").is_str("tool")
+        && message.get("isError").js() == Js::Bool(true)
+        && message.get("toolCallId").as_str().as_deref() == Some(call_id.as_ref())
+        && source.get("kind").is_str("tool")
+        && text.get("type").is_str("text")
+        && text.get("text").as_str().is_some()
 }
 
-/// `decodeSeqRanges` of the released V2 codec: expand a physical `sourceEventSeqs` array, whose
-/// members are seqs or inclusive `[start, end]` ranges, into the logical seq list.
+/// `decodeSeqRanges` of the released V2 codec; see [`dsh_session::decode_source_event_seqs`].
 /// @param value - the physical array.
-/// @param max_entries - the event's own seq; every source precedes it.
-/// @returns the unique earlier seqs, strictly increasing when any range was used, or the error.
+/// @param max_entries - the event's own seq.
+/// @returns the logical seqs, or the error.
 pub fn decode_seq_ranges(value: Raw<'_>, max_entries: u64) -> Check<Vec<u64>> {
-    if !value.is_array() {
-        return fail("sourceEventSeqs must be an array");
-    }
-    let mut output: Vec<u64> = Vec::new();
-    let mut has_range = false;
-    for entry in value.elements() {
-        if !entry.is_array() {
-            output.push(count(entry, "sourceEventSeqs member")?);
-            continue;
-        }
-        let bounds = entry.elements();
-        if bounds.len() != 2 {
-            return fail("sourceEventSeqs range must be a [start, end] pair");
-        }
-        let start = count(bounds[0], "sourceEventSeqs range start")?;
-        let end = count(bounds[1], "sourceEventSeqs range end")?;
-        if start > end || end >= max_entries || end - start + 1 > max_entries.saturating_sub(output.len() as u64) {
-            return fail("sourceEventSeqs range exceeds its event seq");
-        }
-        output.extend(start..=end);
-        has_range = true;
-    }
-    let mut seen = std::collections::HashSet::with_capacity(output.len());
-    if output.iter().any(|source| *source >= max_entries || !seen.insert(*source)) {
-        return fail("sourceEventSeqs ranges must contain unique earlier seqs");
-    }
-    if has_range && output.windows(2).any(|pair| pair[1] <= pair[0]) {
-        return fail("sourceEventSeqs ranges must be strictly increasing");
-    }
-    Ok(output)
+    dsh_session::decode_source_event_seqs(value, max_entries).map_err(SessionFormatError::invalid)
 }
 
 /// The identity a `subagent/catalog` payload contributes to the uniqueness checks.
@@ -576,20 +527,26 @@ mod tests {
         let valid = r#"{"type":"system/message","seq":0,"time":0,"data":{"turn":1,"step":1,"message":{"id":"m","role":"system","source":{"kind":"system-prompt"},"content":[{"type":"text","text":"x"},{"type":"plugin:x"}]}}}"#;
         assert!(admit(valid).is_ok());
         assert!(admit(&valid.replace(r#""turn":1"#, r#""turn":0"#)).is_err());
-        assert!(admit(&valid.replace(r#"{"type":"plugin:x"}"#, r#"{"type":"image","attachment":{"attachmentId":"a","mediaType":"image/bmp","bytes":1,"width":1,"height":1}}"#)).is_err());
+        assert!(admit(&valid.replace(
+            r#"{"type":"plugin:x"}"#,
+            r#"{"type":"image","attachment":{"attachmentId":"a","mediaType":"image/bmp","bytes":1,"width":1,"height":1}}"#
+        ))
+        .is_err());
     }
 
     #[test]
     fn tool_results_are_first_class_and_fork_results_keep_identity() {
         let message = |extra: &str| {
-            format!(r#"{{"type":"tool/result","seq":5,"time":0,"surfaceOp":"append","data":{{"message":{{"id":"forked-tool-result-c-5","role":"tool","source":{{"kind":"tool","callId":"c"}},"toolCallId":"c","isError":true,"content":[{{"type":"text","text":"t"}}]}}{extra}}}}}"#)
+            format!(
+                r#"{{"type":"tool/result","seq":5,"time":0,"surfaceOp":"append","data":{{"message":{{"id":"forked-tool-result-c-5","role":"tool","source":{{"kind":"tool","callId":"c"}},"toolCallId":"c","isError":true,"content":[{{"type":"text","text":"t"}}]}}{extra}}}}}"#
+            )
         };
         assert!(admit(&message("")).is_ok());
         let not_started = r#","error":{"code":"TOOL_NOT_STARTED","name":"ToolNotStartedError"}"#;
         assert!(admit(&message(not_started)).is_ok());
         assert!(admit(&message(not_started).replace("-c-5", "-c-4")).is_err());
         assert!(admit(&message("").replace(r#""toolCallId":"c""#, r#""toolCallId":"d""#)).is_err());
-        assert!(admit(&message("").replace(r#","isError":true"#, "") .replace("}]}}", r#"}]},"error":{}}"#)).is_err());
+        assert!(admit(&message("").replace(r#","isError":true"#, "").replace("}]}}", r#"}]},"error":{}}"#)).is_err());
     }
 
     #[test]
@@ -606,7 +563,9 @@ mod tests {
     fn catalog_facts_follow_their_version() {
         let v3 = Raw(Some(r#"{"version":3,"childId":"c","mode":"external","name":"scout","childCreatedAt":1}"#));
         assert_eq!(native_catalog_fact(v3).unwrap().name.as_deref(), Some("scout"));
-        assert!(native_catalog_fact(Raw(Some(r#"{"version":3,"childId":"c","mode":"external","name":"lead","childCreatedAt":1}"#))).is_err());
+        assert!(
+            native_catalog_fact(Raw(Some(r#"{"version":3,"childId":"c","mode":"external","name":"lead","childCreatedAt":1}"#))).is_err()
+        );
         assert!(native_catalog_fact(Raw(Some(r#"{"version":2,"childId":"c","mode":"external","childCreatedAt":1}"#))).is_ok());
         assert!(native_catalog_fact(Raw(Some(r#"{"version":1,"childId":"c","mode":"external","childCreatedAt":1}"#))).is_err());
         assert!(native_catalog_fact(Raw(Some(r#"{"version":0,"childId":"c","mode":"continuable","childCreatedAt":1}"#))).is_err());

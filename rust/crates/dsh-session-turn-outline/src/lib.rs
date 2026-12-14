@@ -205,7 +205,13 @@ mod tests {
 
     #[test]
     fn previews_join_collapse_and_clip_like_the_typescript_unit() {
-        assert_eq!(text(&preview(&blocks(r#"[{"type":"text","text":"  hello\n\n"},{"type":"image"},{"type":"text","text":"world "}]"#), 50).unwrap()), "hello world");
+        assert_eq!(
+            text(
+                &preview(&blocks(r#"[{"type":"text","text":"  hello\n\n"},{"type":"image"},{"type":"text","text":"world "}]"#), 50)
+                    .unwrap()
+            ),
+            "hello world"
+        );
         let long = format!(r#"[{{"type":"text","text":"{}"}}]"#, "word ".repeat(30));
         let clipped = text(&preview(&blocks(&long), 50).unwrap());
         assert_eq!(clipped.encode_utf16().count(), 50);

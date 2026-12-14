@@ -16,6 +16,9 @@ serde_json = { version = "1", features = ["raw_value"] }
 sonic-rs = "0.5"
 zstd = { version = "0.13", default-features = false }
 dsh-js-text = { path = "crates/dsh-js-text" }
+dsh-compaction-image-offload = { path = "crates/dsh-compaction-image-offload" }
+dsh-session-data-persisted = { path = "crates/dsh-session-data-persisted" }
+dsh-session-store = { path = "crates/dsh-session-store" }
 dsh-session = { path = "crates/dsh-session" }
 dsh-llm = { path = "crates/dsh-llm" }
 dsh-session-projection = { path = "crates/dsh-session-projection" }

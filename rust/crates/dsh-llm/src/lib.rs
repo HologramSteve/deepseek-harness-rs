@@ -136,8 +136,10 @@ mod tests {
     #[test]
     fn skips_non_token_chunks_and_empty_members() {
         assert_eq!(
-            first(r#"[{"type":"chunk","time":1,"chunk":{"type":"block-start","index":0,"blockType":"text"}},
-                     {"type":"text-chunks","time0":10,"index":0,"dt":[2,3],"texts":["","","x"]}]"#),
+            first(
+                r#"[{"type":"chunk","time":1,"chunk":{"type":"block-start","index":0,"blockType":"text"}},
+                     {"type":"text-chunks","time0":10,"index":0,"dt":[2,3],"texts":["","","x"]}]"#
+            ),
             Some(15.0)
         );
     }
@@ -157,7 +159,10 @@ mod tests {
 
     #[test]
     fn field_order_does_not_matter_and_later_records_are_skipped() {
-        assert_eq!(first(r#"[{"texts":["a"],"dt":[],"time0":3,"index":0,"type":"reasoning-chunks"},{"type":"bogus-but-skipped"}]"#), Some(3.0));
+        assert_eq!(
+            first(r#"[{"texts":["a"],"dt":[],"time0":3,"index":0,"type":"reasoning-chunks"},{"type":"bogus-but-skipped"}]"#),
+            Some(3.0)
+        );
     }
 
     #[test]

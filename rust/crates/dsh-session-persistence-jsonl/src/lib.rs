@@ -48,11 +48,9 @@ impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Corrupt(message) | Self::Unsupported(message) => f.write_str(message),
-            Self::MigrationNotPorted { path, version } => write!(
-                f,
-                "{} is format v{version}; migrating it to v{SESSION_FORMAT_VERSION} is not ported to Rust yet",
-                path.display()
-            ),
+            Self::MigrationNotPorted { path, version } => {
+                write!(f, "{} is format v{version}; migrating it to v{SESSION_FORMAT_VERSION} is not ported to Rust yet", path.display())
+            }
             Self::NotFound(id) => write!(f, "no JSONL session \"{id}\" exists"),
             Self::Io(error) => write!(f, "{error}"),
         }
@@ -88,6 +86,8 @@ struct StoredEvent {
     time: f64,
     ignorable: bool,
     data: Option<(u32, u32)>,
+    surface_op: Option<(u32, u32)>,
+    source_event_seqs: Option<(u32, u32)>,
     row: (u32, u32),
 }
 
@@ -137,6 +137,8 @@ impl SessionLog {
             time: stored.time,
             data: stored.data.map(|(start, end)| &self.text[start as usize..end as usize]),
             ignorable: stored.ignorable,
+            surface_op: stored.surface_op.map(|(start, end)| &self.text[start as usize..end as usize]),
+            source_event_seqs: stored.source_event_seqs.map(|(start, end)| &self.text[start as usize..end as usize]),
             row: &self.text[stored.row.0 as usize..stored.row.1 as usize],
         })
     }
@@ -214,10 +216,13 @@ impl RowScanner {
             Err(detail) => return self.reject(detail, is_turn_end),
         };
         let ignorable = row.ignorable.is_present();
-        let data = row.data.0.map(|raw| {
+        let span = |raw: &str| {
             let offset = base + (raw.as_ptr() as usize - text.as_ptr() as usize);
             (offset as u32, (offset + raw.len()) as u32)
-        });
+        };
+        let data = row.data.0.map(span);
+        let surface_op = row.surface_op.0.map(span);
+        let source_event_seqs = row.source_event_seqs.0.map(span);
         let name = row.type_name().unwrap_or_default();
         let event_type = match known_index(&name) {
             Some(index) => StoredType::Known(index),
@@ -231,7 +236,7 @@ impl RowScanner {
             }
         };
         let row = ((base + start) as u32, (base + end) as u32);
-        self.events.push(StoredEvent { event_type, time, ignorable, data, row });
+        self.events.push(StoredEvent { event_type, time, ignorable, data, surface_op, source_event_seqs, row });
         self.committed_bytes = end_byte;
         Ok(())
     }
@@ -293,9 +298,7 @@ fn into_text(bytes: Vec<u8>) -> String {
 }
 
 fn split_header(plaintext: &[u8]) -> Result<usize, ReadError> {
-    memchr::memchr(b'\n', plaintext)
-        .map(|index| index + 1)
-        .ok_or_else(|| ReadError::Corrupt("empty or header-less session log".into()))
+    memchr::memchr(b'\n', plaintext).map(|index| index + 1).ok_or_else(|| ReadError::Corrupt("empty or header-less session log".into()))
 }
 
 /// Read a plaintext current-generation artifact.
@@ -360,14 +363,8 @@ fn finish(
     if text.len() > u32::MAX as usize {
         return Err(ReadError::Unsupported("session log plaintext exceeds 4 GiB".into()));
     }
-    let log = SessionLog {
-        header,
-        text,
-        events: scanner.events,
-        committed_bytes: scanner.committed_bytes,
-        torn_truncate_to,
-        recovered_tail,
-    };
+    let log =
+        SessionLog { header, text, events: scanner.events, committed_bytes: scanner.committed_bytes, torn_truncate_to, recovered_tail };
     let events: Vec<SessionEvent<'_>> = log.events().collect();
     if let Err(error) = dsh_session_format_v3_to_v4::assert_released_v4_relationships(&log.header, &events) {
         return Err(ReadError::Corrupt(format!("stored log is corrupt: SessionFormatError: {error}")));
@@ -535,9 +532,14 @@ mod tests {
 
     #[test]
     fn a_recoverable_issue_fails_once_a_later_turn_end_decodes() {
-        let tail_only = plain(&[r#"{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}"#, "{not json", r#"{"type":"step/start","seq":2,"time":2}"#]);
+        let tail_only = plain(&[
+            r#"{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}"#,
+            "{not json",
+            r#"{"type":"step/start","seq":2,"time":2}"#,
+        ]);
         assert_eq!(read_plain(tail_only, Recovery::Recoverable).unwrap().len(), 1);
-        let ended = plain(&[r#"{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}"#, "{not json", r#"{"type":"turn/end","seq":2,"time":2}"#]);
+        let ended =
+            plain(&[r#"{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}"#, "{not json", r#"{"type":"turn/end","seq":2,"time":2}"#]);
         assert!(matches!(read_plain(ended, Recovery::Recoverable), Err(ReadError::Corrupt(_))));
         let strict = plain(&["{not json"]);
         assert!(matches!(read_plain(strict, Recovery::Strict), Err(ReadError::Corrupt(_))));
@@ -580,10 +582,7 @@ mod tests {
 
     #[test]
     fn admission_failures_are_not_recoverable() {
-        let rows = plain(&[
-            "{not json",
-            r#"{"type":"user/message","seq":1,"time":1,"data":{"role":"developer","content":[]}}"#,
-        ]);
+        let rows = plain(&["{not json", r#"{"type":"user/message","seq":1,"time":1,"data":{"role":"developer","content":[]}}"#]);
         assert!(matches!(read_plain(rows, Recovery::Recoverable), Err(ReadError::Corrupt(message)) if message.contains("developer role")));
     }
 

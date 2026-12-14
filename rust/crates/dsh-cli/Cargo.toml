@@ -18,3 +18,5 @@ dsh-session-projection.workspace = true
 dsh-session-stats.workspace = true
 dsh-session-turn-outline.workspace = true
 dsh-session-persistence-jsonl.workspace = true
+dsh-session-data-persisted.workspace = true
+dsh-compaction-image-offload.workspace = true

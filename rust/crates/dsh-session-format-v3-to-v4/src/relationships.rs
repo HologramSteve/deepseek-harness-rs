@@ -97,7 +97,8 @@ struct Row<'a> {
     event_type: &'a str,
     seq: u64,
     known: bool,
-    row: Raw<'a>,
+    surface_op: Raw<'a>,
+    source_event_seqs: Raw<'a>,
     data: Raw<'a>,
 }
 
@@ -107,13 +108,14 @@ impl<'a> Row<'a> {
             event_type: event.event_type.as_ref(),
             seq: event.seq,
             known: is_known_event_type(&event.event_type),
-            row: Raw(Some(event.row)),
+            surface_op: Raw(event.surface_op),
+            source_event_seqs: Raw(event.source_event_seqs),
             data: Raw(event.data),
         }
     }
 
     fn surface_op(&self) -> Raw<'a> {
-        self.row.field("surfaceOp")
+        self.surface_op
     }
 
     fn appends(&self) -> bool {
@@ -278,7 +280,9 @@ impl<'a> Relationships<'a> {
             }
             let definition = definitions[0];
             if definition.field("description").as_str().is_none() || !definition.field("parameters").is_object() {
-                return fail(format!("developer/message tool-addition \"{name}\" requires a complete tool definition in headerSeq {header_seq}"));
+                return fail(format!(
+                    "developer/message tool-addition \"{name}\" requires a complete tool definition in headerSeq {header_seq}"
+                ));
             }
         }
         Ok(())
@@ -310,7 +314,7 @@ impl<'a> Relationships<'a> {
         if last < first {
             return fail(format!("{} replacement range is not on the current surface", row.event_type));
         }
-        let sources = row.row.field("sourceEventSeqs");
+        let sources = row.source_event_seqs;
         array(sources, "replacement sourceEventSeqs")?;
         let sources = decode_seq_ranges(sources, row.seq)?;
         let removed: Vec<u64> = self.surface[first..=last].to_vec();
@@ -362,7 +366,10 @@ impl<'a> Relationships<'a> {
         match message {
             None => {
                 let pending = &mut self.tools[index].1;
-                if pending.started || !pending.name.strict_eq(&data.field("name").js()) || !pending.arguments.strict_eq(&data.field("arguments").js()) {
+                if pending.started
+                    || !pending.name.strict_eq(&data.field("name").js())
+                    || !pending.arguments.strict_eq(&data.field("arguments").js())
+                {
                     return fail(format!("tool/call {id} does not match one advertised tool call"));
                 }
                 pending.started = true;
@@ -510,7 +517,8 @@ impl<'a> Relationships<'a> {
                 return fail("compaction/start does not match the open turn");
             }
             let id = text(data.field("compactionId"), "compactionId")?;
-            self.compaction = Some(Compaction { id, command: data.field("sourceCommandId").js(), turn: owner, seq: row.seq, summarized: false });
+            self.compaction =
+                Some(Compaction { id, command: data.field("sourceCommandId").js(), turn: owner, seq: row.seq, summarized: false });
             return Ok(());
         }
         let open_turn = self.turn;
@@ -588,7 +596,9 @@ impl<'a> Relationships<'a> {
                 self.next_turn += 1.0;
             }
             "step/start" => {
-                let opens = self.turn.is_some_and(|open| turn.is_number(open)) && self.step.is_none() && data.field("step").js().is_number(self.next_step);
+                let opens = self.turn.is_some_and(|open| turn.is_number(open))
+                    && self.step.is_none()
+                    && data.field("step").js().is_number(self.next_step);
                 if !opens {
                     return fail("step/start does not match the open turn and next step");
                 }
@@ -637,7 +647,7 @@ fn not_started_repair(row: &Row<'_>, data: Raw<'_>, message: Raw<'_>, call_id: &
     if !error.field("name").is_str("ToolNotStartedError")
         || !error.field("code").is_str("TOOL_NOT_STARTED")
         || message.field("isError").js() != Js::Bool(true)
-        || row.row.field("sourceEventSeqs").is_present()
+        || row.source_event_seqs.is_present()
     {
         return Ok(false);
     }
@@ -815,11 +825,16 @@ mod tests {
         let mut unresolved = TURN.to_vec();
         unresolved.remove(4);
         assert!(check(&unresolved[..4]).is_ok());
-        let ended: Vec<_> = TURN[..4].iter().copied().chain([r#"{"type":"step/end","seq":4,"time":0,"data":{"turn":1,"step":1}}"#]).collect();
+        let ended: Vec<_> =
+            TURN[..4].iter().copied().chain([r#"{"type":"step/end","seq":4,"time":0,"data":{"turn":1,"step":1}}"#]).collect();
         assert!(check(&ended).unwrap_err().message.contains("unresolved tool call c1"));
         assert!(check(&[r#"{"type":"turn/start","seq":0,"time":0,"data":{"turn":2}}"#]).is_err());
         assert!(check(&[r#"{"type":"step/start","seq":0,"time":0,"data":{"turn":1,"step":1}}"#]).is_err());
-        let mismatched = TURN[..3].iter().copied().chain([r#"{"type":"tool/call","seq":3,"time":0,"data":{"turn":1,"step":1,"callId":"c1","name":"write","arguments":"{}"}}"#]).collect::<Vec<_>>();
+        let mismatched = TURN[..3]
+            .iter()
+            .copied()
+            .chain([r#"{"type":"tool/call","seq":3,"time":0,"data":{"turn":1,"step":1,"callId":"c1","name":"write","arguments":"{}"}}"#])
+            .collect::<Vec<_>>();
         assert!(check(&mismatched).unwrap_err().message.contains("does not match one advertised tool call"));
     }
 
@@ -834,7 +849,12 @@ mod tests {
             ]
         };
         assert!(check(&rows(r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":[{"name":"ping","description":"d","parameters":{}}]}}}"#)).is_ok());
-        assert!(check(&rows(r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":"{{tools}}"}}}"#)).unwrap_err().message.contains("must name exactly one tool"));
+        assert!(check(&rows(
+            r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":"{{tools}}"}}}"#
+        ))
+        .unwrap_err()
+        .message
+        .contains("must name exactly one tool"));
         assert!(check(&rows(r#"{"type":"request/header","seq":2,"time":0,"data":{"header":{"config":{"provider":"p"},"tools":[{"name":"ping","parameters":{}}]}}}"#)).unwrap_err().message.contains("complete tool definition"));
     }
 
@@ -861,11 +881,25 @@ mod tests {
             r#"{"type":"request/header","seq":1,"time":0,"data":{"header":{"config":{"provider":"p"}}}}"#,
         ];
         let with = |more: &[&'static str]| head.iter().copied().chain(more.iter().copied()).collect::<Vec<_>>();
-        let first = r#"{"type":"llm/retry","seq":2,"time":0,"data":{"turn":1,"step":0,"provider":"p","policyKey":"k","retryId":"r","retry":1}}"#;
-        assert!(check(&with(&[first, r#"{"type":"llm/retry-started","seq":3,"time":0,"data":{"turn":1,"step":0,"retryId":"r","retry":1}}"#])).is_ok());
-        assert!(check(&with(&[first, r#"{"type":"llm/retry","seq":3,"time":0,"data":{"turn":1,"step":0,"provider":"p","policyKey":"k","retryId":"r","retry":3}}"#])).is_err());
-        assert!(check(&with(&[r#"{"type":"llm/retry","seq":2,"time":0,"data":{"turn":1,"step":0,"provider":"other","policyKey":"k","retryId":"r","retry":1}}"#])).is_err());
-        assert!(check(&with(&[r#"{"type":"llm/retry-started","seq":2,"time":0,"data":{"turn":1,"step":0,"retryId":"r","retry":1}}"#])).is_err());
+        let first =
+            r#"{"type":"llm/retry","seq":2,"time":0,"data":{"turn":1,"step":0,"provider":"p","policyKey":"k","retryId":"r","retry":1}}"#;
+        assert!(check(&with(&[
+            first,
+            r#"{"type":"llm/retry-started","seq":3,"time":0,"data":{"turn":1,"step":0,"retryId":"r","retry":1}}"#
+        ]))
+        .is_ok());
+        assert!(check(&with(&[
+            first,
+            r#"{"type":"llm/retry","seq":3,"time":0,"data":{"turn":1,"step":0,"provider":"p","policyKey":"k","retryId":"r","retry":3}}"#
+        ]))
+        .is_err());
+        assert!(check(&with(&[
+            r#"{"type":"llm/retry","seq":2,"time":0,"data":{"turn":1,"step":0,"provider":"other","policyKey":"k","retryId":"r","retry":1}}"#
+        ]))
+        .is_err());
+        assert!(
+            check(&with(&[r#"{"type":"llm/retry-started","seq":2,"time":0,"data":{"turn":1,"step":0,"retryId":"r","retry":1}}"#])).is_err()
+        );
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! Usage: `dsh-session-open <root> [session-id] [--compression zstd|none]`. Prints one JSON line
 //! with timings, event count, peak RSS, and both projection views.
 
+use dsh_compaction_image_offload::ImageOffloadProjection;
+use dsh_session_data_persisted::open_read;
 use dsh_session_persistence_jsonl::layout::JsonlCompression;
 use dsh_session_persistence_jsonl::JsonlReader;
 use dsh_session_projection::{ProjectionFold, ProjectionUnit};
@@ -51,7 +53,7 @@ fn run() -> Result<String, String> {
 
     let cpu_started = cpu_ms();
     let started = Instant::now();
-    let log = JsonlReader::new(root, compression).open(id).map_err(|error| error.to_string())?;
+    let log = open_read(&JsonlReader::new(root, compression), id, &[&ImageOffloadProjection]).map_err(|error| error.to_string())?;
     let open_ms = started.elapsed().as_secs_f64() * 1e3;
     let projection_started = Instant::now();
     let mut stats = ProjectionFold::<SessionStats>::default();

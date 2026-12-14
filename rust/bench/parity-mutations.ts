@@ -4,7 +4,8 @@
  * below that applies to it rewrites one row (the first or the last matching row) and both
  * implementations open the result. Outcomes must agree: both reject, or both accept with
  * identical projection views. Mutations cover row admission, released row decoding, and
- * generation-wide checks, plus one rewrite that both must accept.
+ * generation-wide checks, plus rewrites that both must accept, including JSON string escapes
+ * that `JSON.stringify` never emits.
  *
  * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures]
  */
@@ -23,6 +24,8 @@ interface Mutation {
   readonly applies: (row: Row) => boolean
   /** Rewrite one row in place. */
   readonly apply: (row: Row) => void
+  /** Rewrite the serialized row, for encodings that `JSON.stringify` never produces. */
+  readonly rewrite?: (line: string) => string
 }
 
 function object(value: unknown): Json | undefined {
@@ -167,6 +170,102 @@ const MUTATIONS: readonly Mutation[] = [
     apply: (row) => { row.data = 1 },
   },
   {
+    name: 'message without id',
+    applies: row => MESSAGE_TYPES.has(row.type) && message(row) !== undefined,
+    apply: (row) => { delete (message(row) as Json)['id'] },
+  },
+  {
+    name: 'assistant source without model',
+    applies: row => row.type === 'assistant/message' && object(message(row)?.['source']) !== undefined,
+    apply: (row) => { delete (object((message(row) as Json)['source']) as Json)['model'] },
+  },
+  {
+    name: 'assistant stream not an array',
+    applies: row => row.type === 'assistant/message',
+    apply: (row) => { (object(row.data) as Json)['stream'] = {} },
+  },
+  {
+    name: 'request header invalid reason',
+    applies: row => row.type === 'request/header',
+    apply: (row) => { (object(row.data) as Json)['reason'] = 'later' },
+  },
+  {
+    name: 'request header without model',
+    applies: row => row.type === 'request/header' && object(object(object(row.data)?.['header'])?.['config']) !== undefined,
+    apply: (row) => { delete (object(object(object(row.data)?.['header'])?.['config']) as Json)['model'] },
+  },
+  {
+    name: 'request header unknown adapter default',
+    applies: row => row.type === 'request/header' && object(object(row.data)?.['header']) !== undefined,
+    apply: (row) => { (object(object(row.data)?.['header']) as Json)['adapterDefaults'] = { temperature: true } },
+  },
+  {
+    name: 'request header empty tools',
+    applies: row => row.type === 'request/header' && object(object(row.data)?.['header']) !== undefined,
+    apply: (row) => { (object(object(row.data)?.['header']) as Json)['tools'] = [] },
+  },
+  {
+    name: 'message without surfaceOp',
+    applies: row => MESSAGE_TYPES.has(row.type),
+    apply: (row) => { delete row['surfaceOp'] },
+  },
+  {
+    name: 'surfaceOp on a log-only event',
+    applies: row => row.type === 'turn/start',
+    apply: (row) => { row['surfaceOp'] = 'append' },
+  },
+  {
+    name: 'replace op with extra key',
+    applies: row => object(row['surfaceOp']) !== undefined,
+    apply: (row) => { (object(row['surfaceOp']) as Json)['note'] = 1 },
+  },
+  {
+    name: 'assistant sourceEventSeqs',
+    applies: row => row.type === 'assistant/message' && row.seq > 0,
+    apply: (row) => { row['sourceEventSeqs'] = [0] },
+  },
+  {
+    name: 'system section index out of range',
+    applies: row => row.type === 'system/message' && Array.isArray(object(message(row)?.['source'])?.['sections']),
+    apply: (row) => {
+      const sections = (object((message(row) as Json)['source']) as Json)['sections'] as Json[]
+      sections.push({ name: 'extra-section', state: 'active', order: 0, contentIndex: 999 })
+    },
+  },
+  {
+    name: 'image offload missing image',
+    applies: row => row.type === 'image/offload',
+    apply: (row) => { (((object(row.data) as Json)['targets'] as Json[])[0] as Json)['imageIndexes'] = [999] },
+  },
+  {
+    name: 'tool result replacement changes metadata',
+    applies: row => row.type === 'tool/result' && object(row['surfaceOp']) !== undefined,
+    apply: (row) => { (object(row.data) as Json)['note'] = 1 },
+  },
+  {
+    name: 'escaped message id',
+    applies: row => MESSAGE_TYPES.has(row.type) && typeof message(row)?.['id'] === 'string',
+    apply: (row) => { const target = message(row) as Json; target['id'] = `${String(target['id'])}\n"` },
+  },
+  {
+    name: 'unicode-escaped surfaceOp',
+    applies: row => row['surfaceOp'] === 'append',
+    apply: () => {},
+    rewrite: line => line.replace('"surfaceOp":"append"', '"surfaceOp":"app\\u0065nd"'),
+  },
+  {
+    name: 'escaped event type',
+    applies: () => true,
+    apply: () => {},
+    rewrite: line => line.replace(/^\{"type":"([^"]*)\//, '{"type":"$1\\/'),
+  },
+  {
+    name: 'unicode-escaped source kind',
+    applies: row => MESSAGE_TYPES.has(row.type) && typeof object(message(row)?.['source'])?.['kind'] === 'string',
+    apply: () => {},
+    rewrite: line => line.replace(/"source":\{"kind":"(.)/, (_, first: string) => `"source":{"kind":"\\u${first.charCodeAt(0).toString(16).padStart(4, '0')}`),
+  },
+  {
     name: 'unknown required type',
     applies: () => true,
     apply: (row) => { row.type = 'future/event' },
@@ -196,7 +295,8 @@ for (const [index, fixture] of fixtures.entries()) {
       if (target === undefined) continue
       const row = JSON.parse(rows[target] as string) as Row
       mutation.apply(row)
-      const mutated = [header as string, ...rows.slice(0, target), JSON.stringify(row), ...rows.slice(target + 1)]
+      const line = JSON.stringify(row)
+      const mutated = [header as string, ...rows.slice(0, target), mutation.rewrite?.(line) ?? line, ...rows.slice(target + 1)]
       const root = join(scratch, `${index}-${cases}`)
       cases += 1
       await writeArtifact(root, id, mutated)

@@ -42,8 +42,8 @@ pub fn parse_header_record(record: &[u8]) -> Result<SessionHeader, ReadError> {
         return Err(ReadError::Corrupt("empty or header-less session log".into()));
     }
     let text = String::from_utf8_lossy(&record[..record.len() - 1]);
-    let parsed: Value = serde_json::from_str(&text)
-        .map_err(|_| ReadError::Corrupt("corrupt session log: header line is not valid JSON".into()))?;
+    let parsed: Value =
+        serde_json::from_str(&text).map_err(|_| ReadError::Corrupt("corrupt session log: header line is not valid JSON".into()))?;
     let Value::Object(object) = parsed else {
         return Err(ReadError::Corrupt("corrupt session log: first line is not a JSON object".into()));
     };
@@ -109,7 +109,10 @@ mod tests {
 
     #[test]
     fn accepts_a_current_header() {
-        let header = parse(r#"{"type":"session","version":4,"id":"s","createdAt":1,"cwd":"/w","isSeeded":false,"delegationDepth":0,"origin":"side"}"#).unwrap();
+        let header = parse(
+            r#"{"type":"session","version":4,"id":"s","createdAt":1,"cwd":"/w","isSeeded":false,"delegationDepth":0,"origin":"side"}"#,
+        )
+        .unwrap();
         assert_eq!(header.id, "s");
         assert_eq!(header.cwd.as_deref(), Some("/w"));
         assert_eq!(header.origin, Some(SessionOrigin::Side));

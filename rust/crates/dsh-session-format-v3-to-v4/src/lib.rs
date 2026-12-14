@@ -12,8 +12,10 @@
 
 pub mod admission;
 pub mod developer;
-pub mod json;
 pub mod relationships;
+mod view;
+
+pub use dsh_session::json;
 
 pub use admission::{assert_v4_message_sources, assert_v4_row_admission, decode_seq_ranges, native_catalog_fact, RowFields};
 pub use developer::assert_v4_developer_data;
