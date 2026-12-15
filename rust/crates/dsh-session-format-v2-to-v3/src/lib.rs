@@ -8,11 +8,11 @@
 //! the V2 → V3 stage. V3 artifact restoration is not ported: V2 and V3 logs are read only to
 //! migrate them to V4.
 
-pub mod frozen;
+pub use dsh_session_format::value;
 pub mod migration;
-pub mod value;
 
 use dsh_session::format_error::SessionFormatError;
+use dsh_session_format_v0_to_v1::payload;
 use serde_json::Value;
 use value::{count, fail, keys, object, record, refuse, safe_integer, string, Check, Object};
 
@@ -128,6 +128,9 @@ pub fn decode_v2_header(value: &Value) -> Check<ReleasedHeader> {
 /// The released V2 physical header rules; `version` is the generation the header must name.
 fn decode_released_header(value: &Value, version: u32) -> Check<ReleasedHeader> {
     let label = "released v2 physical header";
+    if !value::is_lossless_json(value) {
+        return fail(format!("{label} is not lossless JSON"));
+    }
     let Some(header) = value.as_object() else { return fail(format!("{label} must be an object")) };
     let required = ["type", "version", "id", "createdAt", "isSeeded", "delegationDepth"];
     let optional = ["cwd", "parentSession", "origin", "agentPreset"];
@@ -197,7 +200,7 @@ fn assert_system(data: &Object) -> Check {
     }
     let mut user = message.clone();
     user.insert("role".into(), Value::from("user"));
-    frozen::assert_released_payload_semantics("user/message", 0, Some(&Value::Object(user)), 3)
+    payload::assert_released_payload_semantics("user/message", 0, Some(&Value::Object(user)), 3)
 }
 
 /// `assertV3StructuralRow`: structural payload rules checked even beyond a recoverable row failure.

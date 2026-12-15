@@ -3,15 +3,24 @@
 //! `validation-helpers.ts`. Later generations reuse these rules for their own payloads; they never
 //! change with the installed Session package.
 
-use crate::value::{count, fail, quoted, safe_integer, strict_eq, string, Check, Object};
+use dsh_session_format::value::{count, fail, quoted, safe_integer, strict_eq, string, Check, Object};
 use serde_json::Value;
 
-fn record<'a>(value: Option<&'a Value>, label: &str) -> Check<&'a Object> {
+/// `releasedV0Record`: a plain JSON object.
+/// @param value - candidate.
+/// @param label - diagnostic subject.
+/// @returns the object, or `<label> must be a JSON object`.
+pub fn record<'a>(value: Option<&'a Value>, label: &str) -> Check<&'a Object> {
     value.and_then(Value::as_object).map_or_else(|| fail(format!("{label} must be a JSON object")), Ok)
 }
 
 /// `assertReleasedV0Keys`: unexpected members are reported before missing ones.
-fn keys(record: &Object, required: &[&str], optional: &[&str], label: &str) -> Check {
+/// @param record - candidate object.
+/// @param required - members that must exist.
+/// @param optional - additional admitted members.
+/// @param label - diagnostic subject.
+/// @returns `Ok`, or the first violation.
+pub fn keys(record: &Object, required: &[&str], optional: &[&str], label: &str) -> Check {
     if let Some(unexpected) = record.keys().find(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str())) {
         return fail(format!("{label} has unexpected member {}", Value::from(unexpected.as_str())));
     }

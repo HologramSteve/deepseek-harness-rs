@@ -1,0 +1,15 @@
+[package]
+name = "dsh-session-format-v1-to-v2"
+description = "The released V1 → V2 migration stage (port of @deepseek-ai/dsh-session-format-v1-to-v2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsh-llm.workspace = true
+dsh-session.workspace = true
+dsh-session-format.workspace = true
+dsh-session-format-v0-to-v1.workspace = true
+serde_json.workspace = true

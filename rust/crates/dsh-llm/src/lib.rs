@@ -8,6 +8,8 @@
 //! [`assistant_stream_first_token_time`] reads the stream straight from its JSON text and
 //! decodes records and run members lazily, stopping at the first token.
 
+pub mod accumulator;
+
 use serde::Deserialize;
 use sonic_rs::{to_array_iter, LazyValue};
 use std::borrow::Cow;

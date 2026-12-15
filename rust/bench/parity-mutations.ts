@@ -8,7 +8,7 @@
  * generation-wide checks, plus rewrites that both must accept, including JSON string escapes
  * that `JSON.stringify` never emits.
  *
- * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [2|3|4]
+ * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [1|2|3|4]
  */
 
 import { readFile, rm } from 'node:fs/promises'
@@ -55,6 +55,7 @@ function encodeRanges(values: readonly number[]): unknown[] {
   return output
 }
 
+const PACKED_TYPES = new Set(['text-chunks', 'reasoning-chunks', 'tool-call-chunks'])
 const MESSAGE_TYPES = new Set(['user/message', 'system/message', 'assistant/message', 'tool/result', 'developer/message'])
 
 const MUTATIONS: readonly Mutation[] = [
@@ -374,6 +375,36 @@ const MUTATIONS: readonly Mutation[] = [
     },
   },
   {
+    name: 'packed row short dt',
+    applies: row => PACKED_TYPES.has(row.type) && Array.isArray(object(row.data)?.['dt']) && (object(row.data)?.['dt'] as unknown[]).length > 0,
+    apply: (row) => { ((object(row.data) as Json)['dt'] as unknown[]).pop() },
+  },
+  {
+    name: 'packed row negative gap',
+    applies: row => PACKED_TYPES.has(row.type) && Array.isArray(object(row.data)?.['dt']) && (object(row.data)?.['dt'] as unknown[]).length > 0,
+    apply: (row) => { ((object(row.data) as Json)['dt'] as unknown[])[0] = -5 },
+  },
+  {
+    name: 'packed row other index',
+    applies: row => PACKED_TYPES.has(row.type),
+    apply: (row) => { (object(row.data) as Json)['index'] = 7 },
+  },
+  {
+    name: 'packed row unexpected member',
+    applies: row => PACKED_TYPES.has(row.type),
+    apply: (row) => { row['seq'] = row['seq0'] },
+  },
+  {
+    name: 'message without chunk citations',
+    applies: row => row.type === 'assistant/message' && row['sourceEventSeqs'] !== undefined,
+    apply: (row) => { delete row['sourceEventSeqs'] },
+  },
+  {
+    name: 'message with empty chunk citations',
+    applies: row => row.type === 'assistant/message' && row['sourceEventSeqs'] !== undefined,
+    apply: (row) => { row['sourceEventSeqs'] = [] },
+  },
+  {
     name: 'unknown required type',
     applies: () => true,
     apply: (row) => { row.type = 'future/event' },
@@ -386,8 +417,8 @@ const MUTATIONS: readonly Mutation[] = [
 ]
 
 const [scratchArg, binaryArg, limitArg = 'all', versionArg = '4'] = process.argv.slice(2)
-if (scratchArg === undefined || binaryArg === undefined || !['2', '3', '4'].includes(versionArg)) {
-  throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [2|3|4]')
+if (scratchArg === undefined || binaryArg === undefined || !['1', '2', '3', '4'].includes(versionArg)) {
+  throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [1|2|3|4]')
 }
 const version = Number(versionArg)
 const scratch = resolve(scratchArg)

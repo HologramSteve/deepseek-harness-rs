@@ -10,5 +10,6 @@ rust-version.workspace = true
 [dependencies]
 dsh-session.workspace = true
 serde_json.workspace = true
-dsh-js-text.workspace = true
+dsh-session-format.workspace = true
+dsh-session-format-v0-to-v1.workspace = true
 sha2.workspace = true

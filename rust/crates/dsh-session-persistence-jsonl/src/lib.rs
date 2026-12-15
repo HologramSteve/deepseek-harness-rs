@@ -9,8 +9,8 @@
 //! truncates to. In a plaintext artifact the first undecodable row stops the committed prefix,
 //! and a later decodable `turn/end` row turns that recoverable tail into a read failure.
 //!
-//! A format v2 or v3 generation is migrated to v4 in memory ([`migrate`]); a v2 or v3 parent with
-//! child artifacts and generations older than v2 report [`ReadError::MigrationNotPorted`].
+//! A format v1, v2, or v3 generation is migrated to v4 in memory ([`migrate`]); a v1, v2, or v3
+//! parent with child artifacts and v0 generations report [`ReadError::MigrationNotPorted`].
 
 pub mod header;
 pub mod layout;
@@ -523,7 +523,7 @@ impl JsonlReader {
         let log = match found.version {
             4 if zstd => read_zstd(&bytes, Recovery::Recoverable)?,
             4 => read_plain(bytes, Recovery::Recoverable)?,
-            version @ (2 | 3) => {
+            version @ (1..=3) => {
                 self.assert_source_identity(&found, id).map_err(|error| match error {
                     ReadError::Corrupt(detail) => ReadError::Corrupt(format!(
                         "session \"{id}\": stored log is corrupt: Error: {detail} (raw log: {})",
@@ -547,7 +547,7 @@ impl JsonlReader {
                 })?
             }
             _ => {
-                let missing = "the v0 to v2 migrations";
+                let missing = "the v0 to v1 migration";
                 return Err(ReadError::MigrationNotPorted { path: found.path, version: found.version, missing });
             }
         };
@@ -578,12 +578,13 @@ impl JsonlReader {
     /// path before any row is read.
     fn assert_source_identity(&self, found: &ResolvedGeneration, id: &str) -> Result<(), ReadError> {
         let Some(value) = self.header_value(&found.path) else { return Ok(()) };
-        let header = match found.version {
-            2 => dsh_session_format_v2_to_v3::decode_v2_header(&value),
-            _ => dsh_session_format_v2_to_v3::decode_v3_header(&value),
+        let fields = match found.version {
+            1 => dsh_session_format_v0_to_v1::codec::decode_legacy_header(&value, 1).map(|header| header.fields),
+            2 => dsh_session_format_v2_to_v3::decode_v2_header(&value).map(|header| header.fields),
+            _ => dsh_session_format_v2_to_v3::decode_v3_header(&value).map(|header| header.fields),
         };
-        let Ok(header) = header else { return Ok(()) };
-        let field = |key: &str| header.fields.get(key).and_then(serde_json::Value::as_str);
+        let Ok(fields) = fields else { return Ok(()) };
+        let field = |key: &str| fields.get(key).and_then(serde_json::Value::as_str);
         self.assert_stored_identity(found, id, field("id").unwrap_or_default(), field("cwd"))
     }
 }

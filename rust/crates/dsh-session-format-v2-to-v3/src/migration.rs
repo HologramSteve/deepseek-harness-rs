@@ -4,9 +4,10 @@
 //! become `system/message` heads, audited references move to target seqs, and retired code-mode
 //! names become PTC names.
 
-use crate::value::{count, fail, is_str, keys, object, record, refuse, safe_integer, string, Check, Object};
-use crate::{assert_v3_event, frozen, is_surface, v2_disposition, ReleasedHeader};
+use crate::{assert_v3_event, is_surface, v2_disposition, ReleasedHeader};
 use dsh_session::format_error::SessionFormatError;
+use dsh_session_format::value::{count, fail, is_str, keys, object, record, refuse, safe_integer, string, Check, Object};
+use dsh_session_format_v0_to_v1::payload;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -73,7 +74,7 @@ fn assert_event(event: &Object) -> Check {
         return fail("ignorable must be true");
     }
     if surface {
-        frozen::assert_released_surface_metadata(event, seq, event_type, true)?;
+        payload::assert_released_surface_metadata(event, seq, event_type, true)?;
         if !event.contains_key("surfaceOp") {
             return fail(format!("{event_type} requires surfaceOp"));
         }
@@ -83,7 +84,7 @@ fn assert_event(event: &Object) -> Check {
     keys(data, required, optional, &format!("{event_type} data"))?;
     assert_owned_content(event_type, seq, data)?;
     if event_type != "assistant/attempt" {
-        frozen::assert_released_payload_semantics(event_type, seq, event.get("data"), 2)?;
+        payload::assert_released_payload_semantics(event_type, seq, event.get("data"), 2)?;
     }
     if matches!(event_type, "assistant/message" | "assistant/attempt") {
         for coordinate in ["turn", "step"] {
@@ -269,7 +270,7 @@ fn content_block(value: Option<&Value>, label: &str) -> Check {
         leaf.insert("content".into(), json!([]));
     }
     let probe = json!({"id": "content-admission", "role": "user", "source": {"kind": "user"}, "content": [leaf]});
-    frozen::assert_released_payload_semantics("user/message", 0, Some(&probe), 2).map_err(|error| {
+    payload::assert_released_payload_semantics("user/message", 0, Some(&probe), 2).map_err(|error| {
         SessionFormatError::invalid(format!(
             "{label}: invalid message content kind {}: {}",
             stringify(block.get("type")),
@@ -371,7 +372,7 @@ fn rename_message_source(message: &mut Object) {
 /// omitted, then `assertV3Event`.
 fn canonicalize_transformed_event(mut event: Object) -> Check<Object> {
     let event_type = string(event.get("type")).unwrap_or_default().to_owned();
-    let subject = format!("format v2 {event_type} at seq {}", crate::value::js_text(event.get("seq")));
+    let subject = format!("format v2 {event_type} at seq {}", dsh_session_format::value::js_text(event.get("seq")));
     if let Some(operation) = event.get("surfaceOp").filter(|operation| *operation != "append") {
         let replace = record(Some(operation), &format!("{subject} surfaceOp"))?;
         if replace.len() != 3 || !is_str(replace.get("op"), "replace") || !replace.contains_key("start") || !replace.contains_key("end") {
@@ -382,7 +383,7 @@ fn canonicalize_transformed_event(mut event: Object) -> Check<Object> {
         event.insert("surfaceOp".into(), json!({"op": "replace", "startSeq": start, "endSeq": end}));
     }
     if event_type == "request/header" {
-        let seq = crate::value::js_text(event.get("seq"));
+        let seq = dsh_session_format::value::js_text(event.get("seq"));
         let data = record(event.get("data"), &format!("format v2 request/header at seq {seq} data"))?;
         let header = record(data.get("header"), &format!("format v2 request/header at seq {seq} header"))?;
         let empty = |key: &str, value: &Value| match key {
@@ -449,7 +450,7 @@ impl V2ToV3Stage {
     /// @returns `Ok`, or the first failure.
     pub fn transform_event(&mut self, event: Value, emit: &mut impl FnMut(Value) -> Check) -> Check {
         let Value::Object(mut event) = event else { return fail("format v2 source event must be an object") };
-        if crate::value::number(event.get("seq")) != Some(self.mapping.len() as f64) {
+        if dsh_session_format::value::number(event.get("seq")) != Some(self.mapping.len() as f64) {
             return fail("format v2 source events must be dense");
         }
         let seq = self.mapping.len() as u64;
@@ -484,7 +485,7 @@ impl V2ToV3Stage {
             self.target_cut = Some(self.target_seq);
         }
         if event_type == "session-log-deepseek/delivery-accepted" {
-            let version = crate::value::number(data.get("sessionFormatVersion"));
+            let version = dsh_session_format::value::number(data.get("sessionFormatVersion"));
             if version == Some(3.0) {
                 return fail("format v2 delivery marker claims target format v3");
             }

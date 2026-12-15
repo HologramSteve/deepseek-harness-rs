@@ -31,7 +31,8 @@ export interface Outcome {
 }
 
 /**
- * Bind snapshot placeholders and restore dense `seq` and synthetic `time` fields. Released v2 and
+ * Bind snapshot placeholders and restore dense `seq` and synthetic `time` fields (`seq0` and `time0`
+ * on packed v0 and v1 chunk rows, which advance `seq` by their member count). Released v2 and
  * v3 request headers require tool schemas, so for those generations a `{{tools}}` placeholder is
  * dropped and a list of tool names becomes empty schemas, as in the v3 → v4 corpus test.
  * @param text - recorded `session*.v<version>.jsonl` text.
@@ -43,13 +44,26 @@ export function materialize(text: string, version = 4): { readonly id: string; r
   const [headerLine, ...rows] = bound.split('\n').filter(line => line.length > 0)
   const header = JSON.parse(headerLine as string) as { id: string }
   const lines = [headerLine as string]
-  rows.forEach((row, seq) => {
+  let seq = 0
+  for (const row of rows) {
     const event = JSON.parse(row) as Record<string, unknown>
     if (version < 4) bindRequestTools(event)
     const { type, ...rest } = event
-    lines.push(JSON.stringify({ type, seq, time: typeof event['time'] === 'number' ? event['time'] : TIME_ZERO + seq * 1_000, ...rest }))
-  })
+    const packed = PACKED_ROW_TYPES.has(type as string)
+    const time = typeof event[packed ? 'time0' : 'time'] === 'number' ? event[packed ? 'time0' : 'time'] : TIME_ZERO + seq * 1_000
+    lines.push(JSON.stringify(packed ? { type, seq0: seq, time0: time, ...rest } : { type, seq, time, ...rest }))
+    seq += packed ? packedLength(event) : 1
+  }
   return { id: header.id, lines }
+}
+
+/** Released v0 and v1 rows that pack several `assistant/chunk` events. */
+const PACKED_ROW_TYPES = new Set(['text-chunks', 'reasoning-chunks', 'tool-call-chunks'])
+
+function packedLength(event: Record<string, unknown>): number {
+  const data = event['data'] as Record<string, unknown> | undefined
+  const members = data?.[event['type'] === 'tool-call-chunks' ? 'args' : 'texts']
+  return Array.isArray(members) ? members.length : 1
 }
 
 function bindRequestTools(event: Record<string, unknown>): void {

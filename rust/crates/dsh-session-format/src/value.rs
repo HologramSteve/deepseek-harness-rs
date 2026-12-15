@@ -171,3 +171,16 @@ pub fn normalize(value: &mut Value) {
         _ => {}
     }
 }
+
+/// `snapshotJsonValue` admission of a parsed value: it survives a JSON round trip, so it holds no
+/// negative zero.
+/// @param value - a parsed value.
+/// @returns whether the value is lossless JSON.
+pub fn is_lossless_json(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.as_f64().is_none_or(|number| !(number == 0.0 && number.is_sign_negative())),
+        Value::Array(items) => items.iter().all(is_lossless_json),
+        Value::Object(members) => members.values().all(is_lossless_json),
+        _ => true,
+    }
+}

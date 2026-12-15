@@ -1,0 +1,14 @@
+[package]
+name = "dsh-session-format-v0-to-v1"
+description = "Released V0 and V1 payload rules, dispositions, and physical codec (port of @deepseek-ai/dsh-session-format-v0-to-v1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsh-js-text.workspace = true
+dsh-session.workspace = true
+dsh-session-format.workspace = true
+serde_json.workspace = true
