@@ -45,11 +45,11 @@ pub fn decode_legacy_header(value: &Value, version: u32) -> Check<LegacyHeader> 
     if string(header.get("id")).is_none() {
         return fail(format!("released v{version} header id must be a string"));
     }
-    let created_at = count(header.get("createdAt"), &format!("released v{version} header createdAt"))?;
-    let delegation_depth = count(header.get("delegationDepth"), &format!("released v{version} header delegationDepth"))?;
+    let created_at = count(header.get("createdAt"), format!("released v{version} header createdAt"))?;
+    let delegation_depth = count(header.get("delegationDepth"), format!("released v{version} header delegationDepth"))?;
     let seed_length = match header.get("seedLength") {
         None => 0,
-        Some(seed) => count(Some(seed), &format!("released v{version} header seedLength"))?,
+        Some(seed) => count(Some(seed), format!("released v{version} header seedLength"))?,
     };
     for key in ["cwd", "parentSession", "agentPreset"] {
         if header.get(key).is_some_and(|field| !field.is_string()) {
@@ -167,13 +167,13 @@ fn is_safe(value: f64) -> bool {
 fn decode_packed_run(row: &Object, kind: &str, row_index: usize) -> Check<ChunkRun> {
     let label = format!("released {kind} row {row_index}");
     keys(row, &["type", "seq0", "time0", "data"], &[], &label)?;
-    let seq0 = count(row.get("seq0"), &format!("{label} seq0"))?;
-    let time0 = safe_integer(row.get("time0"), &format!("{label} time0"))?;
-    let data = record(row.get("data"), &format!("{label} data"))?;
+    let seq0 = count(row.get("seq0"), format_args!("{label} seq0"))?;
+    let time0 = safe_integer(row.get("time0"), format_args!("{label} time0"))?;
+    let data = record(row.get("data"), format_args!("{label} data"))?;
     let tool = kind == "tool-call-chunks";
     let (required, optional): (&[&str], &[&str]) =
         if tool { (&["turn", "step", "index", "id", "dt", "args"], &["name"]) } else { (&["turn", "step", "index", "dt", "texts"], &[]) };
-    keys(data, required, optional, &format!("{label} data"))?;
+    keys(data, required, optional, format_args!("{label} data"))?;
     let payload = data.get(if tool { "args" } else { "texts" }).and_then(Value::as_array);
     let Some(payload) = payload.filter(|payload| !payload.is_empty() && payload.iter().all(Value::is_string)) else {
         return fail(format!("{label} payload must be a non-empty string array"));
@@ -183,20 +183,20 @@ fn decode_packed_run(row: &Object, kind: &str, row_index: usize) -> Check<ChunkR
     };
     let mut last_time = time0;
     for gap in gaps {
-        let gap = safe_integer(Some(gap), &format!("{label} dt member"))?;
+        let gap = safe_integer(Some(gap), format_args!("{label} dt member"))?;
         last_time += gap;
         if !is_safe(last_time) || last_time == 0.0 && last_time.is_sign_negative() {
             return fail(format!("{label} member time must be a safe integer"));
         }
     }
-    let turn = count(data.get("turn"), &format!("{label} turn"))?;
-    let step = count(data.get("step"), &format!("{label} step"))?;
-    let index = count(data.get("index"), &format!("{label} index"))?;
+    let turn = count(data.get("turn"), format_args!("{label} turn"))?;
+    let step = count(data.get("step"), format_args!("{label} step"))?;
+    let index = count(data.get("index"), format_args!("{label} index"))?;
     if tool && (string(data.get("id")).is_none_or(str::is_empty) || data.get("name").is_some_and(|name| !name.is_string())) {
         return fail(format!("{label} id and optional name must be strings"));
     }
     let last_seq = seq0 + payload.len() as u64 - 1;
-    count(Some(&Value::from(last_seq)), &format!("{label} final seq"))?;
+    count(Some(&Value::from(last_seq)), format_args!("{label} final seq"))?;
     let mut stream = Object::new();
     stream.insert("type".into(), Value::from(kind));
     stream.insert("time0".into(), number(time0));
@@ -251,7 +251,7 @@ fn decode_item(row: Value, row_index: usize) -> Check<Item> {
         return decode_packed_run(&row, &kind, row_index).map(Item::Run);
     }
     if let Some(physical) = row.get("sourceEventSeqs") {
-        let seq = count(row.get("seq"), &format!("released Session row {row_index} seq"))?;
+        let seq = count(row.get("seq"), format!("released Session row {row_index} seq"))?;
         let logical = decode_seq_ranges(physical, seq)?;
         row.insert("sourceEventSeqs".into(), Value::Array(logical));
     }

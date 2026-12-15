@@ -246,15 +246,15 @@ pub fn assert_v3_event(event: &Object) -> Check {
     if !event.get("type").is_some_and(Value::is_string) {
         return fail(format!("{subject} type must be a string"));
     }
-    let seq = count(event.get("seq"), &format!("{subject} seq"))?;
-    safe_integer(event.get("time"), &format!("{subject} time"))?;
+    let seq = count(event.get("seq"), format!("{subject} seq"))?;
+    safe_integer(event.get("time"), format!("{subject} time"))?;
     if event.get("ignorable").is_some_and(|ignorable| ignorable != &Value::Bool(true)) {
         return fail(format!("{subject} ignorable must be true when present"));
     }
     if is_surface(event_type) {
         let Some(operation) = event.get("surfaceOp") else { return fail(format!("{subject} requires a surfaceOp marker")) };
         if operation.as_str() != Some("append") {
-            let replace = record(Some(operation), &format!("{subject} surfaceOp"))?;
+            let replace = record(Some(operation), format!("{subject} surfaceOp"))?;
             if replace.len() != 3
                 || string(replace.get("op")) != Some("replace")
                 || !replace.contains_key("startSeq")
@@ -263,7 +263,7 @@ pub fn assert_v3_event(event: &Object) -> Check {
                 return fail(format!("{subject} requires exact replace fields op/startSeq/endSeq"));
             }
             for key in ["startSeq", "endSeq"] {
-                if count(replace.get(key), &format!("{subject} surfaceOp {key}"))? >= seq {
+                if count(replace.get(key), format!("{subject} surfaceOp {key}"))? >= seq {
                     return fail(format!("{subject} replacement endpoints must reference earlier events"));
                 }
             }
@@ -278,7 +278,7 @@ pub fn assert_v3_event(event: &Object) -> Check {
             };
             let mut seen = Vec::with_capacity(sources.len());
             for source in sources {
-                let source = count(Some(source), &format!("{subject} sourceEventSeqs member"))?;
+                let source = count(Some(source), format!("{subject} sourceEventSeqs member"))?;
                 if source >= seq || seen.contains(&source) {
                     return fail(format!("{subject} sourceEventSeqs must be unique earlier seqs"));
                 }
@@ -292,8 +292,8 @@ pub fn assert_v3_event(event: &Object) -> Check {
 
 fn assert_canonical_payload(event: &Object, event_type: &str, subject: &str) -> Check {
     if event_type == "request/header" {
-        let data = record(event.get("data"), &format!("{subject} data"))?;
-        let header = record(data.get("header"), &format!("{subject} header"))?;
+        let data = record(event.get("data"), format!("{subject} data"))?;
+        let header = record(data.get("header"), format!("{subject} header"))?;
         let empty_tools = header.get("tools").and_then(Value::as_array).is_some_and(Vec::is_empty);
         let empty_defaults = object(header.get("adapterDefaults")).is_some_and(Object::is_empty);
         if empty_tools || empty_defaults {
@@ -303,11 +303,11 @@ fn assert_canonical_payload(event: &Object, event_type: &str, subject: &str) -> 
     if event_type != "tool/result" {
         return Ok(());
     }
-    let data = record(event.get("data"), &format!("{subject} data"))?;
+    let data = record(event.get("data"), format!("{subject} data"))?;
     if !data.contains_key("error") {
         return Ok(());
     }
-    let message = record(data.get("message"), &format!("{subject} message"))?;
+    let message = record(data.get("message"), format!("{subject} message"))?;
     let content = message.get("content").and_then(Value::as_array);
     let wrapper = content.filter(|content| content.len() == 1).and_then(|content| content[0].as_object());
     let valid = wrapper
@@ -334,12 +334,12 @@ fn decode_v2_event(row: Value, row_index: usize) -> Check<Value> {
     if !record.get("type").is_some_and(Value::is_string) {
         return fail(format!("released v2 row {row_index} type must be a string"));
     }
-    safe_integer(record.get("time"), &format!("released v2 row {row_index} time"))?;
+    safe_integer(record.get("time"), format!("released v2 row {row_index} time"))?;
     if record.get("ignorable").is_some_and(|ignorable| ignorable != &Value::Bool(true)) {
         return fail(format!("released v2 row {row_index} ignorable must be true when present"));
     }
     if let Some(physical) = record.get("sourceEventSeqs") {
-        let seq = count(record.get("seq"), &format!("released v2 row {row_index} seq"))?;
+        let seq = count(record.get("seq"), format!("released v2 row {row_index} seq"))?;
         let logical = decode_seq_ranges(physical, seq)?;
         record.insert("sourceEventSeqs".into(), Value::from(logical));
     }
@@ -459,7 +459,7 @@ impl ReleasedDecoder {
         let seq = self.event_count - 1;
         let end_seed = event.get("type").and_then(Value::as_str) == Some("session/end-seed");
         if end_seed {
-            let data = record(event.get("data"), &format!("session/end-seed {seq} data"))?;
+            let data = record(event.get("data"), format!("session/end-seed {seq} data"))?;
             if data.get("inherited") == Some(&Value::Bool(true)) {
                 self.v2_inherited = Some(seq);
             }

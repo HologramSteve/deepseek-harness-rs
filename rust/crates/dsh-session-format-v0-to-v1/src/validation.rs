@@ -27,11 +27,11 @@ pub fn assert_released_header(header: &Object, version: u32) -> Check {
     if string(header.get("id")).is_none() {
         return fail(format!("{label} id must be a string"));
     }
-    count(header.get("createdAt"), &format!("{label} createdAt"))?;
+    count(header.get("createdAt"), format!("{label} createdAt"))?;
     if !header.get("isSeeded").is_some_and(Value::is_boolean) {
         return fail(format!("{label} isSeeded must be a boolean"));
     }
-    count(header.get("delegationDepth"), &format!("{label} delegationDepth"))?;
+    count(header.get("delegationDepth"), format!("{label} delegationDepth"))?;
     for key in ["cwd", "parentSession", "agentPreset"] {
         if header.get(key).is_some_and(|field| !field.is_string()) {
             return fail(format!("{label} {key} must be a string"));
@@ -59,11 +59,11 @@ pub fn assert_released_event_payload(event_type: &str, seq: u64, data: Option<&V
             Value::from(event_type)
         ));
     };
-    let payload = record(data, &format!("{event_type} {seq} data"))?;
+    let payload = record(data, format!("{event_type} {seq} data"))?;
     if event_type == "subagent/descriptor"
         && !payload.get("version").and_then(Value::as_f64).is_some_and(|known| SUBAGENT_DESCRIPTOR_VERSIONS.contains(&known))
     {
-        let descriptor = count(payload.get("version"), &format!("{event_type} {seq} version"))?;
+        let descriptor = count(payload.get("version"), format!("{event_type} {seq} version"))?;
         if version == 0 {
             return refuse(format!("{event_type} {seq} uses unsupported descriptor version {descriptor}"));
         }
@@ -73,7 +73,7 @@ pub fn assert_released_event_payload(event_type: &str, seq: u64, data: Option<&V
     if version == 1 && event_type == "session-log-deepseek/delivery-accepted" {
         optional.push("sessionFormatVersion");
     }
-    keys(payload, disposition.required, &optional, &format!("{event_type} {seq} data"))?;
+    keys(payload, disposition.required, &optional, format!("{event_type} {seq} data"))?;
     for key in disposition.opaque {
         if payload.get(*key).is_some_and(|member| !is_lossless_json(member)) {
             return fail(format!("{event_type} {seq} opaque {key} is not lossless JSON"));

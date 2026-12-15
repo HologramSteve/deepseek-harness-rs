@@ -4,7 +4,7 @@ This workspace is the native Rust port of DeepSeek Harness. The port proceeds pa
 
 ## What runs today
 
-The ported slice opens a format v4 JSONL Session read-only with the same validation as the TypeScript read path, migrates a format v1, v2, or v3 Session to v4 in memory the way the TypeScript reader does on open, and folds the `sessionStats` and `turnOutline` projections.
+The ported slice opens a format v4 JSONL Session read-only with the same validation as the TypeScript read path, migrates a format v0, v1, v2, or v3 Session to v4 in memory the way the TypeScript reader does on open, and folds the `sessionStats` and `turnOutline` projections.
 
 | Crate | TypeScript source | Role |
 |---|---|---|
@@ -15,11 +15,11 @@ The ported slice opens a format v4 JSONL Session read-only with the same validat
 | `dsh-session-stats` | `packages/session/session-stats` | The `sessionStats` projection. |
 | `dsh-session-turn-outline` | `packages/session/session-turn-outline` | The `turnOutline` projection. |
 | `dsh-session-format` | `packages/session/session-format` | JSON guards with `JSON.parse` semantics shared by the released readers and migration stages. |
-| `dsh-session-format-v0-to-v1` | `packages/session/session-format-v0-to-v1` | The frozen released payload rules, the v0 payload inventory, v0 and v1 header and payload admission, and the v0 and v1 physical codec with packed chunk rows. |
+| `dsh-session-format-v0-to-v1` | `packages/session/session-format-v0-to-v1` | The frozen released payload rules, the v0 payload inventory, v0 and v1 header and payload admission, the v0 and v1 physical codec with packed chunk rows, and the v0 → v1 migration stage (legacy event names, turn reasons, steering and message payloads, generated retry, compaction, and message ids). |
 | `dsh-session-format-v1-to-v2` | `packages/session/session-format-v1-to-v2` | The v1 → v2 migration stage: chunk embedding into attempt and message streams, legacy interrupted turns and goal changes, and the inherited-cut marker. |
 | `dsh-session-format-v2-to-v3` | `packages/session/session-format-v2-to-v3` | The released v2 and v3 readers (header, structural row admission, canonical event validation, and the decoder with its recovery) and the v2 → v3 migration stage. |
 | `dsh-session-format-v3-to-v4` | `packages/session/session-format-v3-to-v4` | Released v4 row admission (developer data, message sources, retired syntax, system messages, tool results, fork results), the generation-wide relationship and catalog checks, and the v3 → v4 migration stage. |
-| `dsh-session-persistence-jsonl` | `packages/session/session-persistence-jsonl` | Storage layout, header parsing, Zstandard frame scanning, row admission, released row decoding, torn-tail recovery, storage identity checks, and the in-memory v1 → v2 → v3 → v4 migration on open. |
+| `dsh-session-persistence-jsonl` | `packages/session/session-persistence-jsonl` | Storage layout, header parsing, Zstandard frame scanning, row admission, released row decoding, torn-tail recovery, storage identity checks, and the in-memory v0 → v1 → v2 → v3 → v4 migration on open. |
 | `dsh-session-store` | `packages/core/session-store` | Surface replay validation and the message-projection seam. |
 | `dsh-compaction-image-offload` | `packages/compaction/compaction-image-offload` | The `image/offload` message projection. |
 | `dsh-session-data-persisted` | `packages/core/session-data-persisted` | Read-only open: closers, event validation, and surface replay over a stored log. |
@@ -38,10 +38,10 @@ The workspace requires Rust 1.82 or later. Release builds use fat LTO, one codeg
 
 ## Parity with TypeScript
 
-`bench/parity-corpus.ts` materializes every recorded `snapshots/**/session*.v4.jsonl` file as a Zstandard Session, opens each one with the TypeScript host and with the Rust binary, and compares both outcomes: accepted with identical projection views, or rejected by both. A third argument of `1`, `2`, or `3` uses the `session*.v1.jsonl`, `session*.v2.jsonl`, or `session*.v3.jsonl` files instead, so both implementations migrate each Session on open; packed v1 chunk rows get dense `seq0` and synthetic `time0` fields. For those formats a `{{tools}}` placeholder in a request header is dropped and a list of tool names becomes empty tool schemas, as in the TypeScript v3 → v4 corpus test, because released v2 and v3 headers require schemas. Run it from the repository root after `pnpm install` and a release build:
+`bench/parity-corpus.ts` materializes every recorded `snapshots/**/session*.v4.jsonl` file as a Zstandard Session, opens each one with the TypeScript host and with the Rust binary, and compares both outcomes: accepted with identical projection views, or rejected by both. A third argument of `0`, `1`, `2`, or `3` uses the `session.jsonl` (v0), `session*.v1.jsonl`, `session*.v2.jsonl`, or `session*.v3.jsonl` files instead, so both implementations migrate each Session on open; packed v1 chunk rows get dense `seq0` and synthetic `time0` fields. For those formats a `{{tools}}` placeholder in a request header is dropped and a list of tool names becomes empty tool schemas, as in the TypeScript v3 → v4 corpus test, because released v2 and v3 headers require schemas. Run it from the repository root after `pnpm install` and a release build:
 
 ```sh
-node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> rust/target/release/dsh-session-open [1|2|3|4]
+node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> rust/target/release/dsh-session-open [0|1|2|3|4]
 ```
 
 | Format | Fixtures | Accepted by both | Rejected by both | Mismatches |
@@ -50,21 +50,24 @@ node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> rust/target/rele
 | v3 | 198 | 194 | 4 | 0 |
 | v2 | 150 | 141 | 9 | 0 |
 | v1 | 1 | 1 | 0 | 0 |
+| v0 | 6 | 6 | 0 | 0 |
 
-`bench/parity-mutations.ts` takes the same corpus and, for each of 67 mutations, rewrites the first and the last row that the mutation applies to, then compares both outcomes on the mutated Session. The mutations cover row admission, released row decoding, event validation, surface replay, JSON string escapes, the v3 → v4 transforms (plugin sources, extension content tags, wrapped tool results, deferred tool definitions), the v2 → v3 transforms (request prompts, PTC renames, message sources, file content, repair ids, feedback events), and the v1 → v2 transforms (packed chunk rows and chunk citations); most must be rejected and some must be accepted. Optional arguments limit the number of fixtures and select the format:
+`bench/parity-mutations.ts` takes the same corpus and, for each of 84 mutations, rewrites the first and the last row that the mutation applies to, then compares both outcomes on the mutated Session. The mutations cover row admission, released row decoding, event validation, surface replay, JSON string escapes, the v3 → v4 transforms (plugin sources, extension content tags, wrapped tool results, deferred tool definitions), the v2 → v3 transforms (request prompts, PTC renames, message sources, file content, repair ids, feedback events), the v1 → v2 transforms (packed chunk rows and chunk citations), and the v0 → v1 transforms (legacy turn triggers and end reasons, message prefixes, steering, legacy Assistant and tool-result payloads, retry ids, retired event types, and delivery markers); most must be rejected and some must be accepted. Optional arguments limit the number of fixtures and select the format:
 
 ```sh
-node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> rust/target/release/dsh-session-open [max-fixtures|all] [1|2|3|4]
+node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> rust/target/release/dsh-session-open [max-fixtures|all] [0|1|2|3|4]
 ```
 
-The 42 mutations of the v4 run over all 393 fixtures gave 22,921 cases with 0 mismatches. The 61 mutations give 16,190 cases over all 198 v3 fixtures and 11,490 cases over all 150 v2 fixtures, with 0 mismatches in both runs. The 67 mutations over the one v1 fixture give 71 cases with 0 mismatches.
+The 42 mutations of the v4 run over all 393 fixtures gave 22,921 cases with 0 mismatches. The 61 mutations give 16,190 cases over all 198 v3 fixtures and 11,490 cases over all 150 v2 fixtures, with 0 mismatches in both runs. The 84 mutations give 561 cases over the six v0 fixtures and 85 cases over the one v1 fixture, with 0 mismatches in both runs.
 
 ## Benchmarks
 
 `bench/compare.ts` generates synthetic released v0 Sessions with `benchmarks/session-open/synthetic-released-v0-session.ts`, migrates each to v4 through the TypeScript store, and runs 7 fresh processes of each implementation per size, checking that the views agree:
 
 ```sh
-node --import tsx/esm rust/bench/compare.ts <scratch-dir> rust/target/release/dsh-session-open
+node --import tsx/esm rust/bench/compare.ts <scratch-dir> rust/target/release/dsh-session-open [samples] [current|v0]
 ```
 
-`bench/session-open-baseline.ts` is the TypeScript side (`generate` and `measure` subcommands). Recorded sessions serve only the parity check; timings use synthetic Sessions only.
+With `v0` as the last argument the Sessions stay released v0 generations, and both implementations migrate them to v4 in memory inside the timed open.
+
+`bench/session-open-baseline.ts` is the TypeScript side (`generate` and `measure` subcommands; `generate` takes `v0` to skip the stored migration). Recorded sessions serve only the parity check; timings use synthetic Sessions only.

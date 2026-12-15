@@ -4,5 +4,6 @@
 
 pub mod codec;
 pub mod dispositions;
+pub mod migration;
 pub mod payload;
 pub mod validation;

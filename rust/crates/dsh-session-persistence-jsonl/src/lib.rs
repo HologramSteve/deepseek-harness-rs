@@ -9,8 +9,8 @@
 //! truncates to. In a plaintext artifact the first undecodable row stops the committed prefix,
 //! and a later decodable `turn/end` row turns that recoverable tail into a read failure.
 //!
-//! A format v1, v2, or v3 generation is migrated to v4 in memory ([`migrate`]); a v1, v2, or v3
-//! parent with child artifacts and v0 generations report [`ReadError::MigrationNotPorted`].
+//! A format v0, v1, v2, or v3 generation is migrated to v4 in memory ([`migrate`]); such a parent
+//! with child artifacts reports [`ReadError::MigrationNotPorted`].
 
 pub mod header;
 pub mod layout;
@@ -523,7 +523,7 @@ impl JsonlReader {
         let log = match found.version {
             4 if zstd => read_zstd(&bytes, Recovery::Recoverable)?,
             4 => read_plain(bytes, Recovery::Recoverable)?,
-            version @ (1..=3) => {
+            version => {
                 self.assert_source_identity(&found, id).map_err(|error| match error {
                     ReadError::Corrupt(detail) => ReadError::Corrupt(format!(
                         "session \"{id}\": stored log is corrupt: Error: {detail} (raw log: {})",
@@ -545,10 +545,6 @@ impl JsonlReader {
                     }
                     other => other,
                 })?
-            }
-            _ => {
-                let missing = "the v0 to v1 migration";
-                return Err(ReadError::MigrationNotPorted { path: found.path, version: found.version, missing });
             }
         };
         self.assert_stored_identity(&found, id, &log.header.id, log.header.cwd.as_deref())?;
@@ -579,7 +575,9 @@ impl JsonlReader {
     fn assert_source_identity(&self, found: &ResolvedGeneration, id: &str) -> Result<(), ReadError> {
         let Some(value) = self.header_value(&found.path) else { return Ok(()) };
         let fields = match found.version {
-            1 => dsh_session_format_v0_to_v1::codec::decode_legacy_header(&value, 1).map(|header| header.fields),
+            version @ (0 | 1) => {
+                dsh_session_format_v0_to_v1::codec::decode_legacy_header(&value, version as u32).map(|header| header.fields)
+            }
             2 => dsh_session_format_v2_to_v3::decode_v2_header(&value).map(|header| header.fields),
             _ => dsh_session_format_v2_to_v3::decode_v3_header(&value).map(|header| header.fields),
         };

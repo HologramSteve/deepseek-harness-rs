@@ -8,13 +8,13 @@
  * generation-wide checks, plus rewrites that both must accept, including JSON string escapes
  * that `JSON.stringify` never emits.
  *
- * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [1|2|3|4]
+ * Usage: node --import tsx/esm rust/bench/parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [0|1|2|3|4]
  */
 
 import { readFile, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { globSync } from 'node:fs'
-import { materialize, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
+import { fixtureGlob, materialize, PARITY_VERSIONS, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
 
 type Row = Record<string, unknown> & { type: string; seq: number; data?: unknown }
 type Json = Record<string, unknown>
@@ -405,6 +405,110 @@ const MUTATIONS: readonly Mutation[] = [
     apply: (row) => { row['sourceEventSeqs'] = [] },
   },
   {
+    name: 'legacy turn trigger',
+    applies: row => row.type === 'turn/start',
+    apply: (row) => { (row.data as Json)['trigger'] = { kind: 'user' } },
+  },
+  {
+    name: 'legacy turn trigger with empty kind',
+    applies: row => row.type === 'turn/start',
+    apply: (row) => { (row.data as Json)['trigger'] = { kind: '' } },
+  },
+  {
+    name: 'legacy disposed turn end',
+    applies: row => row.type === 'turn/end',
+    apply: (row) => { (row.data as Json)['reason'] = { kind: 'disposed' } },
+  },
+  {
+    name: 'legacy aborted turn end',
+    applies: row => row.type === 'turn/end',
+    apply: (row) => { (row.data as Json)['reason'] = { kind: 'aborted' } },
+  },
+  {
+    name: 'legacy error turn end',
+    applies: row => row.type === 'turn/end',
+    apply: (row) => { (row.data as Json)['reason'] = { kind: 'error', step: 1, message: 'failed' } },
+  },
+  {
+    name: 'legacy error turn end with failure',
+    applies: row => row.type === 'turn/end',
+    apply: (row) => { (row.data as Json)['reason'] = { kind: 'error', step: 1, failure: { message: 'failed', code: 'SERVER', status: 500 } } },
+  },
+  {
+    name: 'legacy error turn end with numeric code',
+    applies: row => row.type === 'turn/end',
+    apply: (row) => { (row.data as Json)['reason'] = { kind: 'error', step: 1, message: 'failed', code: 5 } },
+  },
+  {
+    name: 'legacy request message prefix',
+    applies: row => row.type === 'request/header',
+    apply: (row) => { ((row.data as Json)['header'] as Json)['messagePrefix'] = [] },
+  },
+  {
+    name: 'legacy request message prefix string',
+    applies: row => row.type === 'request/header',
+    apply: (row) => { ((row.data as Json)['header'] as Json)['messagePrefix'] = 'prefix' },
+  },
+  {
+    name: 'fallback request header',
+    applies: row => row.type === 'request/header',
+    apply: (row) => { (row.data as Json)['reason'] = 'fallback' },
+  },
+  {
+    name: 'legacy mode set',
+    applies: row => row.type === 'permission/preset',
+    apply: (row) => { row.type = 'mode/set'; row.data = { mode: 'plan' } },
+  },
+  {
+    name: 'legacy steering message',
+    applies: row => row.type === 'user/message' && object(object(row.data)?.['source'])?.['kind'] === 'user',
+    apply: (row) => {
+      const data = row.data as Json
+      row.type = 'steering/message'
+      row.data = { turn: 1, content: data['content'], source: data['source'] }
+    },
+  },
+  {
+    name: 'legacy wrapped steering message',
+    applies: row => row.type === 'user/message' && object(object(row.data)?.['source'])?.['kind'] === 'user',
+    apply: (row) => {
+      row.type = 'steering/message'
+      row.data = { turn: 1, message: row.data }
+    },
+  },
+  {
+    name: 'legacy retry without id',
+    applies: row => row.type === 'llm/retry',
+    apply: (row) => { delete (row.data as Json)['retryId'] },
+  },
+  {
+    name: 'legacy assistant message',
+    applies: row => row.type === 'assistant/message' && object(object(row.data)?.['message']) !== undefined,
+    apply: (row) => {
+      const data = row.data as Json
+      const { content, source } = data['message'] as Json
+      const { kind: _kind, ...legacySource } = source as Json
+      delete data['message']
+      data['content'] = content
+      data[['pro', 'venance'].join('')] = legacySource
+    },
+  },
+  {
+    name: 'legacy tool result',
+    applies: row => row.type === 'tool/result' && object(object(row.data)?.['message']) !== undefined,
+    apply: (row) => {
+      const data = row.data as Json
+      const [block] = (data['message'] as Json)['content'] as Json[]
+      delete data['message']
+      Object.assign(data, { callId: block?.['toolCallId'], content: block?.['content'], isError: block?.['isError'] })
+    },
+  },
+  {
+    name: 'delivery marker for another Session',
+    applies: row => row.type === 'session-log-deepseek/delivery-accepted',
+    apply: (row) => { (row.data as Json)['sessionId'] = 'another-session' },
+  },
+  {
     name: 'unknown required type',
     applies: () => true,
     apply: (row) => { row.type = 'future/event' },
@@ -417,13 +521,13 @@ const MUTATIONS: readonly Mutation[] = [
 ]
 
 const [scratchArg, binaryArg, limitArg = 'all', versionArg = '4'] = process.argv.slice(2)
-if (scratchArg === undefined || binaryArg === undefined || !['1', '2', '3', '4'].includes(versionArg)) {
-  throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [1|2|3|4]')
+if (scratchArg === undefined || binaryArg === undefined || !PARITY_VERSIONS.includes(versionArg)) {
+  throw new Error('usage: parity-mutations.ts <scratch-dir> <dsh-session-open> [max-fixtures|all] [0|1|2|3|4]')
 }
 const version = Number(versionArg)
 const scratch = resolve(scratchArg)
 const repo = resolve(import.meta.dirname, '..', '..')
-const fixtures = globSync(`snapshots/**/session*.v${version}.jsonl`, { cwd: repo }).sort().slice(0, limitArg === 'all' ? undefined : Number(limitArg))
+const fixtures = globSync(fixtureGlob(version), { cwd: repo }).sort().slice(0, limitArg === 'all' ? undefined : Number(limitArg))
 await rm(scratch, { recursive: true, force: true })
 const counts = new Map<string, { accepted: number; rejected: number }>()
 const mismatches: string[] = []

@@ -94,7 +94,7 @@ impl Attempt {
     }
 
     /// `appendStreamRecord`.
-    fn append(&mut self, source: Object, last_time: f64) {
+    fn append(&mut self, mut source: Object, last_time: f64) {
         let kind = string(source.get("type")).unwrap_or_default().to_owned();
         let Some(previous) =
             self.stream.last_mut().filter(|previous| kind != "chunk" && string(previous.record.get("type")) == Some(&kind))
@@ -113,10 +113,14 @@ impl Attempt {
         let members = if kind == "tool-call-chunks" { "args" } else { "texts" };
         if let Some(Value::Array(gaps)) = previous.record.get_mut("dt") {
             gaps.push(number(gap));
-            gaps.extend(source.get("dt").and_then(Value::as_array).into_iter().flatten().cloned());
+            if let Some(Value::Array(source_gaps)) = source.get_mut("dt") {
+                gaps.append(source_gaps);
+            }
         }
         if let Some(Value::Array(target)) = previous.record.get_mut(members) {
-            target.extend(source.get(members).and_then(Value::as_array).into_iter().flatten().cloned());
+            if let Some(Value::Array(source_members)) = source.get_mut(members) {
+                target.append(source_members);
+            }
         }
         previous.last_time = last_time;
     }
@@ -134,7 +138,7 @@ impl Attempt {
     /// `streamOf`.
     fn stream(&mut self) -> Value {
         self.flush_accumulator();
-        Value::Array(self.stream.iter().map(|entry| Value::Object(entry.record.clone())).collect())
+        Value::Array(std::mem::take(&mut self.stream).into_iter().map(|entry| Value::Object(entry.record)).collect())
     }
 }
 
@@ -337,9 +341,9 @@ impl V1ToV2Stage {
         self.flush_buffered(emit)
     }
 
-    fn transform_chunk(&mut self, event: Object, seq: u64, emit: &mut impl FnMut(Value) -> Check) -> Check {
-        let data = match event.get("data") {
-            Some(Value::Object(data)) => data.clone(),
+    fn transform_chunk(&mut self, mut event: Object, seq: u64, emit: &mut impl FnMut(Value) -> Check) -> Check {
+        let data = match event.get_mut("data") {
+            Some(Value::Object(data)) => std::mem::take(data),
             Some(Value::Null) => return Err(type_error("Cannot read properties of null (reading 'turn')".into())),
             _ => Object::new(),
         };
@@ -506,9 +510,8 @@ impl V1ToV2Stage {
             None => None,
         };
         event.insert("seq".into(), Value::from(target_seq));
-        if let Some(Value::Object(data)) = event.get("data") {
-            let data = self.remap_payload(&event_type, &seq, data.clone())?;
-            event.insert("data".into(), Value::Object(data));
+        if let Some(Value::Object(data)) = event.get_mut("data") {
+            *data = self.remap_payload(&event_type, &seq, std::mem::take(data))?;
         }
         if let Some(sources) = sources {
             event.insert("sourceEventSeqs".into(), sources);
@@ -596,7 +599,10 @@ fn split_goal_change(event_type: &str, event: &Object) -> Option<(Object, Object
 /// `messageEvent`: the message without chunk references, its stream embedded.
 fn message_event(mut event: Object, attempt: &mut Attempt) -> Object {
     event.shift_remove("sourceEventSeqs");
-    let mut data = event.get("data").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut data = match event.get_mut("data") {
+        Some(Value::Object(data)) => std::mem::take(data),
+        _ => Object::new(),
+    };
     data.insert("stream".into(), attempt.stream());
     event.insert("data".into(), Value::Object(data));
     event

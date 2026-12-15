@@ -137,5 +137,22 @@ export async function writeArtifact(root: string, id: string, lines: readonly st
   const [header, ...rows] = lines
   const frames = [zstdCompressSync(`${header}\n`)]
   if (rows.length > 0) frames.push(zstdCompressSync(`${rows.join('\n')}\n`))
-  await writeFile(join(dir, `session.v${version}.jsonl.zstd`), Buffer.concat(frames))
+  await writeFile(join(dir, `${artifactStem(version)}.jsonl.zstd`), Buffer.concat(frames))
 }
+
+/** The generation filename stem of `version`: v0 generations carry no version suffix. */
+function artifactStem(version: number): string {
+  return version === 0 ? 'session' : `session.v${version}`
+}
+
+/**
+ * Recorded snapshot fixtures of one format version.
+ * @param version - the format version, 0 to 4.
+ * @returns the glob that selects them under the repository root.
+ */
+export function fixtureGlob(version: number): string {
+  return `snapshots/**/${version === 0 ? 'session' : 'session*.v' + version}.jsonl`
+}
+
+/** Format versions the parity scripts accept as their version argument. */
+export const PARITY_VERSIONS = ['0', '1', '2', '3', '4']

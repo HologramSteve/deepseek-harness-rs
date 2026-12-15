@@ -3,6 +3,7 @@
 
 use dsh_session::format_error::SessionFormatError;
 use serde_json::{Map, Value};
+use std::fmt::Display;
 
 /// A decoded JSON object, keys in first-occurrence order with the last duplicate's value.
 pub type Object = Map<String, Value>;
@@ -35,9 +36,9 @@ pub fn number(value: Option<&Value>) -> Option<f64> {
 
 /// `sessionFormatCount`: a non-negative safe integer.
 /// @param value - candidate.
-/// @param label - diagnostic subject.
+/// @param label - diagnostic subject, formatted only on failure.
 /// @returns the count, or the error.
-pub fn count(value: Option<&Value>, label: &str) -> Check<u64> {
+pub fn count(value: Option<&Value>, label: impl Display) -> Check<u64> {
     match number(value) {
         Some(number) if number.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&number) && !number.is_sign_negative() => {
             Ok(number as u64)
@@ -48,9 +49,9 @@ pub fn count(value: Option<&Value>, label: &str) -> Check<u64> {
 
 /// `sessionFormatSafeInteger`.
 /// @param value - candidate.
-/// @param label - diagnostic subject.
+/// @param label - diagnostic subject, formatted only on failure.
 /// @returns the integer, or the error.
-pub fn safe_integer(value: Option<&Value>, label: &str) -> Check<f64> {
+pub fn safe_integer(value: Option<&Value>, label: impl Display) -> Check<f64> {
     match number(value) {
         Some(number) if number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER && !(number == 0.0 && number.is_sign_negative()) => {
             Ok(number)
@@ -68,9 +69,9 @@ pub fn object(value: Option<&Value>) -> Option<&Object> {
 
 /// Require an object.
 /// @param value - candidate.
-/// @param label - diagnostic subject.
+/// @param label - diagnostic subject, formatted only on failure.
 /// @returns the object, or the error `<label> must be an object`.
-pub fn record<'a>(value: Option<&'a Value>, label: &str) -> Check<&'a Object> {
+pub fn record(value: Option<&Value>, label: impl Display) -> Check<&Object> {
     object(value).map_or_else(|| fail(format!("{label} must be an object")), Ok)
 }
 
@@ -109,9 +110,9 @@ pub fn strict_eq(left: Option<&Value>, right: Option<&Value>) -> bool {
 /// @param value - object to inspect.
 /// @param required - keys that must be present.
 /// @param optional - additional admitted keys.
-/// @param label - diagnostic subject.
+/// @param label - diagnostic subject, formatted only on failure.
 /// @returns `Ok`, or `<label> lacks required field <key>` / `<label> has unexpected field <key>`.
-pub fn keys(value: &Object, required: &[&str], optional: &[&str], label: &str) -> Check {
+pub fn keys(value: &Object, required: &[&str], optional: &[&str], label: impl Display) -> Check {
     if let Some(missing) = required.iter().find(|key| !value.contains_key(**key)) {
         return fail(format!("{label} lacks required field {missing}"));
     }

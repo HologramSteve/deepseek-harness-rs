@@ -1,16 +1,19 @@
-//! In-memory V1 → V2 → V3 → V4 migration on open.
+//! In-memory V0 → V1 → V2 → V3 → V4 migration on open.
 //!
 //! Port of `decodeStreamingMigration` and `MigratingJsonlRows` in
 //! `packages/session/session-persistence-jsonl/src/generation.ts` with the chained migration
 //! stream of `packages/session/session-format/src/chain.ts`: the rows are decoded by the released
-//! V1, V2, or V3 decoder, a V1 artifact passes through the V1 → V2 stage, a V1 or V2 artifact
-//! passes through the V2 → V3 stage, every artifact passes through
+//! V0, V1, V2, or V3 decoder, a V0 artifact passes through the V0 → V1 stage, a V0 or V1
+//! artifact passes through the V1 → V2 stage, a V1 or V2 artifact
+//! artifact passes through the V2 → V3 stage, every artifact passes through
 //! the V3 → V4 stage, and the transformed artifact is validated by the native V4 scanner and
 //! relationships, which cover `restoreReleasedV4Artifact`. Nothing is published; the source
 //! generation stays unchanged.
 
 use crate::{read_plain, zstd_frames, ReadError, Recovery, SessionLog};
-use dsh_session_format_v0_to_v1::codec::{decode_legacy_header, LegacyDecoder};
+use dsh_session_format_v0_to_v1::codec::{decode_legacy_header, Item, LegacyDecoder};
+use dsh_session_format_v0_to_v1::migration::V0ToV1Stage;
+use dsh_session_format_v0_to_v1::validation::assert_released_header;
 use dsh_session_format_v1_to_v2::V1ToV2Stage;
 use dsh_session_format_v2_to_v3::migration::{migrate_header, V2ToV3Stage};
 use dsh_session_format_v2_to_v3::{decode_v2_header, decode_v3_header, Recovery as V3Recovery, ReleasedDecoder, ReleasedHeader};
@@ -18,6 +21,7 @@ use dsh_session_format_v3_to_v4::migration::V3ToV4Stage;
 use dsh_session_format_v3_to_v4::SessionFormatError;
 use serde_json::Value;
 
+const V0_TO_V1: &str = "@deepseek-ai/dsh-session-format-v0-to-v1";
 const V1_TO_V2: &str = "@deepseek-ai/dsh-session-format-v1-to-v2";
 const V2_TO_V3: &str = "@deepseek-ai/dsh-session-format-v2-to-v3";
 const V3_TO_V4: &str = "@deepseek-ai/dsh-session-format-v3-to-v4";
@@ -57,7 +61,8 @@ struct MigratingRows {
     decoder: Decoder,
     v2_stage: Option<V2ToV3Stage>,
     stage: V3ToV4Stage,
-    events: Vec<Value>,
+    /// The transformed events, serialized as newline-terminated JSONL rows.
+    events: Vec<u8>,
     row_index: usize,
     issue: Option<String>,
 }
@@ -91,7 +96,11 @@ impl MigratingRows {
 
     fn consume(&mut self, line: &[u8]) -> Result<(), ReadError> {
         self.row_index += 1;
-        let row: Value = match serde_json::from_str(&String::from_utf8_lossy(line)) {
+        let parsed = match std::str::from_utf8(line) {
+            Ok(text) => serde_json::from_str(text),
+            Err(_) => serde_json::from_str(&String::from_utf8_lossy(line)),
+        };
+        let row: Value = match parsed {
             Ok(row) => row,
             Err(_) => {
                 self.issue.get_or_insert_with(|| format!("corrupt session log: row {} is not valid JSON", self.row_index));
@@ -107,27 +116,37 @@ impl MigratingRows {
         let (v2_stage, stage, events) = (&mut self.v2_stage, &mut self.stage, &mut self.events);
         match &mut self.decoder {
             Decoder::Released(decoder) => decoder.decode_row(row, &mut |event| downstream(v2_stage, stage, events, event)),
-            Decoder::Legacy { decoder, v1_stage, .. } => {
+            Decoder::Legacy { decoder, v0_stage, v1_stage, .. } => {
                 let mut row = row;
                 dsh_session_format::value::normalize(&mut row);
-                decoder.decode_row(row, &mut |item| {
+                let mut to_v2 = |item: Item| {
                     v1_stage
                         .transform(item, &mut |event| downstream(v2_stage, stage, events, event))
                         .map_err(|error| refusal(V1_TO_V2, 1, error))
-                })
+                };
+                match v0_stage {
+                    Some(v0_stage) => decoder
+                        .decode_row(row, &mut |item| v0_stage.transform(item, &mut to_v2).map_err(|error| refusal(V0_TO_V1, 0, error))),
+                    None => decoder.decode_row(row, &mut to_v2),
+                }
             }
         }
         .map_err(format_error)
     }
 
-    fn finish(mut self, header: &ReleasedHeader) -> Result<String, ReadError> {
+    fn finish(mut self, header: &ReleasedHeader) -> Result<Vec<u8>, ReadError> {
         let (v2_stage, stage, events) = (&mut self.v2_stage, &mut self.stage, &mut self.events);
         match &mut self.decoder {
             Decoder::Released(decoder) => {
                 decoder.finish().map_err(format_error)?;
             }
-            Decoder::Legacy { decoder, v1_stage, inherited_event_count } => {
+            Decoder::Legacy { decoder, v0_stage, v1_stage, inherited_event_count } => {
                 decoder.finish(*inherited_event_count).map_err(format_error)?;
+                if let Some(v0_stage) = v0_stage {
+                    if v0_stage.header_inherited_event_count() != *inherited_event_count {
+                        return Err(ReadError::Corrupt(format!("SessionFormatError: {V0_TO_V1} changed its predeclared inherited cut")));
+                    }
+                }
                 v1_stage
                     .finish(&mut |event| downstream(v2_stage, stage, events, event))
                     .map_err(|error| format_error(refusal(V1_TO_V2, 1, error)))?;
@@ -148,12 +167,9 @@ impl MigratingRows {
         for (key, field) in &header.fields {
             physical.insert(key.clone(), if key == "version" { Value::from(4) } else { field.clone() });
         }
-        let mut text = Value::Object(physical).to_string();
-        text.push('\n');
-        for event in &self.events {
-            text.push_str(&event.to_string());
-            text.push('\n');
-        }
+        let mut text = Vec::with_capacity(self.events.len() + 256);
+        write_row(&mut text, &Value::Object(physical)).map_err(format_error)?;
+        text.append(&mut self.events);
         Ok(text)
     }
 }
@@ -162,23 +178,41 @@ impl MigratingRows {
 enum Decoder {
     /// The released V2 or V3 decoder.
     Released(ReleasedDecoder),
-    /// The released V1 decoder with the V1 → V2 stage it feeds.
-    Legacy { decoder: LegacyDecoder, v1_stage: Box<V1ToV2Stage>, inherited_event_count: u64 },
+    /// The released V0 or V1 decoder with the stages it feeds: the V0 → V1 stage for a V0
+    /// source, then the V1 → V2 stage.
+    Legacy { decoder: LegacyDecoder, v0_stage: Option<Box<V0ToV1Stage>>, v1_stage: Box<V1ToV2Stage>, inherited_event_count: u64 },
 }
 
 /// Pass one V2 or V3 event through the released stages after the decoder.
 fn downstream(
     v2_stage: &mut Option<V2ToV3Stage>,
     stage: &mut V3ToV4Stage,
-    events: &mut Vec<Value>,
+    events: &mut Vec<u8>,
     event: Value,
 ) -> Result<(), SessionFormatError> {
-    let mut to_v4 =
-        |event: Value| stage.transform_event(event, &mut |target| events.push(target)).map_err(|error| refusal(V3_TO_V4, 3, error));
+    let mut to_v4 = |event: Value| {
+        let mut written = Ok(());
+        stage
+            .transform_event(event, &mut |target| {
+                if written.is_ok() {
+                    written = write_row(events, &target);
+                }
+            })
+            .map_err(|error| refusal(V3_TO_V4, 3, error))?;
+        written
+    };
     match v2_stage {
         Some(v2_stage) => v2_stage.transform_event(event, &mut to_v4).map_err(|error| refusal(V2_TO_V3, 2, error)),
         None => to_v4(event),
     }
+}
+
+/// Append `value` to `text` as one JSONL row.
+fn write_row(text: &mut Vec<u8>, value: &Value) -> Result<(), SessionFormatError> {
+    serde_json::to_writer(&mut *text, value)
+        .map_err(|error| SessionFormatError::invalid(format!("transformed event does not serialize: {error}")))?;
+    text.push(b'\n');
+    Ok(())
 }
 
 /// Decode the header line of a `source_version` artifact.
@@ -193,12 +227,21 @@ fn start(header_line: &[u8], source_version: u32) -> Result<(ReleasedHeader, Mig
             "resolved JSONL source filename identifies v{source_version}, but its header identifies v{version}"
         )));
     }
-    if source_version == 1 {
-        let legacy = decode_legacy_header(&value, 1).map_err(format_error)?;
+    if source_version <= 1 {
+        let decoded = decode_legacy_header(&value, source_version).map_err(format_error)?;
+        let (legacy, v0_stage) = if source_version == 0 {
+            let v1 = dsh_session_format_v0_to_v1::migration::migrate_header(&decoded);
+            assert_released_header(&v1.fields, 1)
+                .map_err(|error| ReadError::Unsupported(format!("{V0_TO_V1} refuses this format v0 Session header: {}", error.message)))?;
+            (v1, Some(Box::new(V0ToV1Stage::new(&decoded))))
+        } else {
+            (decoded, None)
+        };
         let source = ReleasedHeader { fields: dsh_session_format_v1_to_v2::migrate_header(&legacy), is_seeded: legacy.is_seeded };
         let header = migrate_header(&source);
-        let v1_stage = Box::new(V1ToV2Stage::new(&legacy, legacy.inherited_event_count, true));
-        let decoder = Decoder::Legacy { decoder: LegacyDecoder::new(true), v1_stage, inherited_event_count: legacy.inherited_event_count };
+        let v1_stage = Box::new(V1ToV2Stage::new(&legacy, legacy.inherited_event_count, v0_stage.is_none()));
+        let inherited_event_count = legacy.inherited_event_count;
+        let decoder = Decoder::Legacy { decoder: LegacyDecoder::new(true), v0_stage, v1_stage, inherited_event_count };
         let rows = MigratingRows::new(decoder, &source, &header);
         return Ok((header, rows));
     }
@@ -213,10 +256,10 @@ fn start(header_line: &[u8], source_version: u32) -> Result<(ReleasedHeader, Mig
     Ok((header, rows))
 }
 
-/// Migrate a V1, V2, or V3 artifact to the logical V4 log it restores to.
+/// Migrate a V0, V1, V2, or V3 artifact to the logical V4 log it restores to.
 /// @param bytes - the artifact.
 /// @param zstd - whether the artifact is Zstandard-framed.
-/// @param source_version - the format version its filename names: 1, 2, or 3.
+/// @param source_version - the format version its filename names: 0, 1, 2, or 3.
 /// @returns the transformed log, validated as V4.
 pub fn read_migrating(bytes: &[u8], zstd: bool, source_version: u32) -> Result<SessionLog, ReadError> {
     let (header, rows) = if zstd {
@@ -248,7 +291,7 @@ pub fn read_migrating(bytes: &[u8], zstd: bool, source_version: u32) -> Result<S
         (header, rows)
     };
     let text = rows.finish(&header)?;
-    read_plain(text.into_bytes(), Recovery::Strict).map_err(|error| match error {
+    read_plain(text, Recovery::Strict).map_err(|error| match error {
         ReadError::Corrupt(detail) | ReadError::Unsupported(detail) => {
             ReadError::Unsupported(format!("Session migration from v{source_version} to v4 refuses the transformed artifact: {detail}"))
         }

@@ -8,10 +8,13 @@
  *
  * Timed endpoint (both sides): cold read-only open of the current generation (locate, read,
  * Zstandard decode, header and row validation, generation-wide relationship validation) followed
- * by the `sessionStats` and `turnOutline` folds. Process wall time additionally covers runtime
+ * by the `sessionStats` and `turnOutline` folds. With the `v0` source argument the Session stays a
+ * released-v0 generation, and the timed open also covers its in-memory migration to the current
+ * format (V0 → V1 → V2 → V3 → V4 stages and validation of the transformed artifact); nothing is
+ * published. Process wall time additionally covers runtime
  * start-up and module loading; the TypeScript side runs from source through tsx.
  *
- * Usage: node --import tsx/esm rust/bench/compare.ts <scratch-dir> <dsh-session-open> [samples]
+ * Usage: node --import tsx/esm rust/bench/compare.ts <scratch-dir> <dsh-session-open> [samples] [current|v0]
  */
 
 import { execFileSync } from 'node:child_process'
@@ -70,8 +73,10 @@ function summarize(samples: readonly Sample[]) {
   }
 }
 
-const [scratchArg, binaryArg, samplesArg = '7'] = process.argv.slice(2)
-if (scratchArg === undefined || binaryArg === undefined) throw new Error('usage: compare.ts <scratch-dir> <dsh-session-open> [samples]')
+const [scratchArg, binaryArg, samplesArg = '7', source = 'current'] = process.argv.slice(2)
+if (scratchArg === undefined || binaryArg === undefined || !['current', 'v0'].includes(source)) {
+  throw new Error('usage: compare.ts <scratch-dir> <dsh-session-open> [samples] [current|v0]')
+}
 const scratch = resolve(scratchArg)
 const binary = resolve(binaryArg)
 const samples = Number(samplesArg)
@@ -79,7 +84,7 @@ const results = []
 for (const shape of SHAPES) {
   const root = join(scratch, `turns-${String(shape.turns)}`)
   await rm(root, { recursive: true, force: true })
-  const generated = JSON.parse(execFileSync(process.execPath, ['--import', 'tsx/esm', baseline, 'generate', root, String(shape.turns), String(shape.textDeltas)], { cwd: repo, encoding: 'utf8' })) as { events: number; logicalBytes: number }
+  const generated = JSON.parse(execFileSync(process.execPath, ['--import', 'tsx/esm', baseline, 'generate', root, String(shape.turns), String(shape.textDeltas), source], { cwd: repo, encoding: 'utf8' })) as { events: number; logicalBytes: number }
   const ts: Sample[] = []
   const rust: Sample[] = []
   for (let index = 0; index < samples; index += 1) {
@@ -105,6 +110,7 @@ for (const shape of SHAPES) {
 
 const ratio = (left: number, right: number): string => `${(left / right).toFixed(1)}×`
 const lines = [
+  `Source generation: ${source === 'v0' ? 'released v0, migrated in memory on open' : 'current'}.`,
   `Machine: ${String(cpus().length)} × ${cpus()[0]?.model ?? 'unknown CPU'}, Node ${process.version}; ${String(samples)} fresh processes per cell, medians.`,
   '',
   '| Workload | Metric | TypeScript | Rust | Speed-up |',

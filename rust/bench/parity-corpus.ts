@@ -1,27 +1,28 @@
 /**
  * Differential parity check between the TypeScript Session read path and the native Rust port.
- * Every recorded `session*.v<version>.jsonl` snapshot under `snapshots/` (version 4 by default, or
- * 3 to compare the in-memory v3 → v4 migration) is materialized as a real Zstandard generation artifact (placeholder ids and cwd bound, dense `seq` and synthetic
+ * Every recorded snapshot of one format version under `snapshots/` (`session*.v<version>.jsonl`,
+ * or `session.jsonl` for v0; version 4 by default, an earlier version to compare the in-memory
+ * migration to v4) is materialized as a real Zstandard generation artifact (placeholder ids and cwd bound, dense `seq` and synthetic
  * `time` restored), opened read-only by the production TypeScript backend with the `sessionStats`
  * and `turnOutline` units, and by `dsh-session-open`. Outcomes must agree: both reject, or both
  * accept with identical event counts and projection views.
  *
- * Usage: node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> <dsh-session-open> [1|2|3|4]
+ * Usage: node --import tsx/esm rust/bench/parity-corpus.ts <scratch-dir> <dsh-session-open> [0|1|2|3|4]
  */
 
 import { readFile, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { globSync } from 'node:fs'
-import { materialize, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
+import { fixtureGlob, materialize, PARITY_VERSIONS, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
 
 const [scratchArg, binaryArg, versionArg = '4'] = process.argv.slice(2)
-if (scratchArg === undefined || binaryArg === undefined || !['1', '2', '3', '4'].includes(versionArg)) {
-  throw new Error('usage: parity-corpus.ts <scratch-dir> <dsh-session-open> [1|2|3|4]')
+if (scratchArg === undefined || binaryArg === undefined || !PARITY_VERSIONS.includes(versionArg)) {
+  throw new Error('usage: parity-corpus.ts <scratch-dir> <dsh-session-open> [0|1|2|3|4]')
 }
 const version = Number(versionArg)
 const scratch = resolve(scratchArg)
 const repo = resolve(import.meta.dirname, '..', '..')
-const fixtures = globSync(`snapshots/**/session*.v${version}.jsonl`, { cwd: repo }).sort()
+const fixtures = globSync(fixtureGlob(version), { cwd: repo }).sort()
 await rm(scratch, { recursive: true, force: true })
 let accepted = 0
 let rejected = 0

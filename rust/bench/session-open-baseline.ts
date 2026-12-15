@@ -1,7 +1,8 @@
 /**
  * TypeScript baseline for the native Session-open port. `generate` writes the session-open benchmark's
- * released-v0 workload and migrates it to the current generation through the production JSONL backend;
- * `measure` times one cold read-only open of that generation plus the `sessionStats` and `turnOutline`
+ * released-v0 workload and migrates it to the current generation through the production JSONL backend,
+ * or with the `v0` source argument leaves only the released-v0 generation, which a read-only open
+ * migrates in memory; `measure` times one cold read-only open of that generation plus the `sessionStats` and `turnOutline`
  * projection folds, and prints the timings with both projection values as one JSON line.
  */
 
@@ -28,8 +29,12 @@ async function host(root: string): Promise<Context> {
   return ctx
 }
 
-async function generate(root: string, turns: number, textDeltas: number): Promise<void> {
+async function generate(root: string, turns: number, textDeltas: number, source: string): Promise<void> {
   const written = await writeSyntheticReleasedV0Session(root, { turns, textDeltas })
+  if (source === 'v0') {
+    process.stdout.write(`${JSON.stringify({ events: written.events, logicalBytes: written.logicalBytes })}\n`)
+    return
+  }
   const ctx = await host(root)
   const data = await ctx.sessionData.open(brandString<SessionId>(SYNTHETIC_SESSION_ID), { mode: 'write' })
   await data.close()
@@ -65,8 +70,10 @@ async function measure(root: string): Promise<void> {
   })}\n`)
 }
 
-const [command, root, turns = '200', textDeltas = '500'] = process.argv.slice(2)
-if (root === undefined) throw new Error('usage: session-open-baseline.ts <generate|measure> <root> [turns] [textDeltas]')
-if (command === 'generate') await generate(root, Number(turns), Number(textDeltas))
+const [command, root, turns = '200', textDeltas = '500', source = 'current'] = process.argv.slice(2)
+if (root === undefined || !['current', 'v0'].includes(source)) {
+  throw new Error('usage: session-open-baseline.ts <generate|measure> <root> [turns] [textDeltas] [current|v0]')
+}
+if (command === 'generate') await generate(root, Number(turns), Number(textDeltas), source)
 else if (command === 'measure') await measure(root)
 else throw new Error(`unknown command ${String(command)}`)

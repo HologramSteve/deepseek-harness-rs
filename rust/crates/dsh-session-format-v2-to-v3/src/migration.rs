@@ -79,9 +79,9 @@ fn assert_event(event: &Object) -> Check {
             return fail(format!("{event_type} requires surfaceOp"));
         }
     }
-    let data = record(event.get("data"), &format!("{event_type} data"))?;
+    let data = record(event.get("data"), format!("{event_type} data"))?;
     let Some((required, optional)) = disposition else { return assert_feedback(event_type, data) };
-    keys(data, required, optional, &format!("{event_type} data"))?;
+    keys(data, required, optional, format!("{event_type} data"))?;
     assert_owned_content(event_type, seq, data)?;
     if event_type != "assistant/attempt" {
         payload::assert_released_payload_semantics(event_type, seq, event.get("data"), 2)?;
@@ -194,7 +194,7 @@ fn assert_owned_content(event_type: &str, seq: u64, data: &Object) -> Check {
     match event_type {
         "user/message" | "tool/code-dispatch" => content_kinds(data.get("content"), &format!("{label}.content"))?,
         "assistant/message" | "tool/result" | "team/message/queued" => {
-            let message = record(data.get("message"), &format!("{label}.message"))?;
+            let message = record(data.get("message"), format!("{label}.message"))?;
             content_kinds(message.get("content"), &format!("{label}.message.content"))?;
         }
         "agent/inbox/spliced" | "session/title-llm-request" => {
@@ -219,7 +219,7 @@ fn assert_owned_content(event_type: &str, seq: u64, data: &Object) -> Check {
             if !is_str(entry.get("type"), "chunk") {
                 continue;
             }
-            let chunk = record(entry.get("chunk"), &format!("{path}.chunk"))?;
+            let chunk = record(entry.get("chunk"), format!("{path}.chunk"))?;
             match string(chunk.get("type")) {
                 Some("block-end") => content_block(chunk.get("block"), &format!("{path}.chunk.block"))?,
                 Some("block-start") => content_kind(chunk.get("blockType"), &format!("{path}.chunk.blockType"))?,
@@ -257,12 +257,12 @@ fn content_block(value: Option<&Value>, label: &str) -> Check {
     if kind == "file" {
         let file = format!("{label} kind \"file\"");
         keys(block, &["type", "attachment"], &[], &file)?;
-        let attachment = record(block.get("attachment"), &format!("{file} attachment"))?;
-        keys(attachment, &["attachmentId", "name", "bytes"], &[], &format!("{file} attachment"))?;
+        let attachment = record(block.get("attachment"), format!("{file} attachment"))?;
+        keys(attachment, &["attachmentId", "name", "bytes"], &[], format!("{file} attachment"))?;
         if string(attachment.get("attachmentId")).is_none_or(str::is_empty) || string(attachment.get("name")).is_none() {
             return fail(format!("{file}: file attachment requires attachmentId and name"));
         }
-        count(attachment.get("bytes"), &format!("{file} attachment bytes"))?;
+        count(attachment.get("bytes"), format!("{file} attachment bytes"))?;
         return Ok(());
     }
     let mut leaf = block.clone();
@@ -301,7 +301,11 @@ fn remap_event(mut event: Object, source_seq: u64, seq: u64, mapping: &[u64]) ->
         Ok(Value::Object(target))
     };
     let event_type = string(event.get("type")).unwrap_or_default().to_owned();
-    let mut data = record(event.get("data"), &event_type)?.clone();
+    record(event.get("data"), &event_type)?;
+    let mut data = match event.get_mut("data") {
+        Some(Value::Object(data)) => std::mem::take(data),
+        _ => Object::new(),
+    };
     match event_type.as_str() {
         "command/done" if data.contains_key("sourceEventSeq") => {
             let target = one(data.get("sourceEventSeq"))?;
@@ -374,18 +378,18 @@ fn canonicalize_transformed_event(mut event: Object) -> Check<Object> {
     let event_type = string(event.get("type")).unwrap_or_default().to_owned();
     let subject = format!("format v2 {event_type} at seq {}", dsh_session_format::value::js_text(event.get("seq")));
     if let Some(operation) = event.get("surfaceOp").filter(|operation| *operation != "append") {
-        let replace = record(Some(operation), &format!("{subject} surfaceOp"))?;
+        let replace = record(Some(operation), format!("{subject} surfaceOp"))?;
         if replace.len() != 3 || !is_str(replace.get("op"), "replace") || !replace.contains_key("start") || !replace.contains_key("end") {
             return fail(format!("{subject} requires exact replace fields op/start/end"));
         }
-        let start = count(replace.get("start"), &format!("{subject} replace start"))?;
-        let end = count(replace.get("end"), &format!("{subject} replace end"))?;
+        let start = count(replace.get("start"), format!("{subject} replace start"))?;
+        let end = count(replace.get("end"), format!("{subject} replace end"))?;
         event.insert("surfaceOp".into(), json!({"op": "replace", "startSeq": start, "endSeq": end}));
     }
     if event_type == "request/header" {
         let seq = dsh_session_format::value::js_text(event.get("seq"));
-        let data = record(event.get("data"), &format!("format v2 request/header at seq {seq} data"))?;
-        let header = record(data.get("header"), &format!("format v2 request/header at seq {seq} header"))?;
+        let data = record(event.get("data"), format!("format v2 request/header at seq {seq} data"))?;
+        let header = record(data.get("header"), format!("format v2 request/header at seq {seq} header"))?;
         let empty = |key: &str, value: &Value| match key {
             "tools" => value.as_array().is_some_and(Vec::is_empty),
             "adapterDefaults" => value.as_object().is_some_and(Object::is_empty),

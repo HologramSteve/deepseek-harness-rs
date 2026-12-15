@@ -10,7 +10,7 @@ use serde_json::Value;
 /// @param value - candidate.
 /// @param label - diagnostic subject.
 /// @returns the object, or `<label> must be a JSON object`.
-pub fn record<'a>(value: Option<&'a Value>, label: &str) -> Check<&'a Object> {
+pub fn record(value: Option<&Value>, label: impl std::fmt::Display) -> Check<&Object> {
     value.and_then(Value::as_object).map_or_else(|| fail(format!("{label} must be a JSON object")), Ok)
 }
 
@@ -20,7 +20,7 @@ pub fn record<'a>(value: Option<&'a Value>, label: &str) -> Check<&'a Object> {
 /// @param optional - additional admitted members.
 /// @param label - diagnostic subject.
 /// @returns `Ok`, or the first violation.
-pub fn keys(record: &Object, required: &[&str], optional: &[&str], label: &str) -> Check {
+pub fn keys(record: &Object, required: &[&str], optional: &[&str], label: impl std::fmt::Display) -> Check {
     if let Some(unexpected) = record.keys().find(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str())) {
         return fail(format!("{label} has unexpected member {}", Value::from(unexpected.as_str())));
     }
@@ -104,8 +104,8 @@ fn each<'a>(value: Option<&'a Value>, label: &str, mut validate: impl FnMut(&'a 
 }
 
 fn coordinate_pair(data: &Object, label: &str) -> Check {
-    count(data.get("turn"), &format!("{label} turn"))?;
-    count(data.get("step"), &format!("{label} step"))?;
+    count(data.get("turn"), format!("{label} turn"))?;
+    count(data.get("step"), format!("{label} step"))?;
     Ok(())
 }
 
@@ -138,7 +138,7 @@ fn llm_failure(value: Option<&Value>, label: &str) -> Check {
     non_empty(failure.get("message"), &format!("{label} message"))?;
     non_empty(failure.get("code"), &format!("{label} code"))?;
     if failure.contains_key("status") {
-        let status = safe_integer(failure.get("status"), &format!("{label} status"))?;
+        let status = safe_integer(failure.get("status"), format!("{label} status"))?;
         if !(100.0..=599.0).contains(&status) {
             return fail(format!("{label} status must be 100 through 599"));
         }
@@ -158,7 +158,7 @@ fn token_usage(value: Option<&Value>, label: &str) -> Check {
     let usage =
         exact(value, label, &["inputTokens", "outputTokens"], &["totalTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"])?;
     for (key, member) in usage {
-        count(Some(member), &format!("{label} {key}"))?;
+        count(Some(member), format!("{label} {key}"))?;
     }
     Ok(())
 }
@@ -205,7 +205,7 @@ fn image_attachment(value: Option<&Value>, label: &str) -> Check {
     let attachment = exact(value, label, &["attachmentId", "mediaType", "bytes", "width", "height"], &["name", "originalDimensions"])?;
     non_empty(attachment.get("attachmentId"), &format!("{label} attachmentId"))?;
     literal(attachment.get("mediaType"), &["image/png", "image/jpeg", "image/webp", "image/gif"], &format!("{label} mediaType"))?;
-    count(attachment.get("bytes"), &format!("{label} bytes"))?;
+    count(attachment.get("bytes"), format!("{label} bytes"))?;
     positive(attachment.get("width"), &format!("{label} width"))?;
     positive(attachment.get("height"), &format!("{label} height"))?;
     if attachment.contains_key("name") {
@@ -238,7 +238,7 @@ fn message(value: Option<&Value>, label: &str, version: u32, expected: Expected)
         Expected::Any => literal(message.get("role"), &["system", "user", "assistant"], &role_label)?,
     }
     content_blocks(message.get("content"), &format!("{label} content"))?;
-    let source = record(message.get("source"), &format!("{label} source"))?;
+    let source = record(message.get("source"), format!("{label} source"))?;
     if version < 2 && expected == Expected::User && string(source.get("kind")) == Some("goal") && source.contains_key("change") {
         legacy_goal_message(message, source, label)?;
     } else {
@@ -247,7 +247,7 @@ fn message(value: Option<&Value>, label: &str, version: u32, expected: Expected)
     if expected == Expected::Tool {
         let content = message.get("content").and_then(Value::as_array).filter(|content| content.len() == 1);
         let block = match content {
-            Some(content) => Some(record(content.first(), &format!("{label} tool result"))?),
+            Some(content) => Some(record(content.first(), format!("{label} tool result"))?),
             None => None,
         };
         let matched = block.is_some_and(|block| {
@@ -261,16 +261,16 @@ fn message(value: Option<&Value>, label: &str, version: u32, expected: Expected)
 }
 
 fn legacy_goal_message(message: &Object, source: &Object, label: &str) -> Check {
-    keys(source, &["kind", "goalId", "revision", "round", "change"], &[], &format!("{label} source"))?;
+    keys(source, &["kind", "goalId", "revision", "round", "change"], &[], format!("{label} source"))?;
     non_empty(source.get("goalId"), &format!("{label} source goalId"))?;
     positive(source.get("revision"), &format!("{label} source revision"))?;
     if source.get("round").and_then(Value::as_f64) != Some(0.0) {
         return fail(format!("{label} legacy goal source round must be 0"));
     }
-    let change = record(source.get("change"), &format!("{label} source change"))?;
+    let change = record(source.get("change"), format!("{label} source change"))?;
     goal_change(change, &format!("{label} source change"))?;
     let clear = string(change.get("operation")) == Some("clear");
-    let reference = record(change.get(if clear { "cleared" } else { "goal" }), &format!("{label} source change ref"))?;
+    let reference = record(change.get(if clear { "cleared" } else { "goal" }), format!("{label} source change ref"))?;
     if !strict_eq(source.get("goalId"), reference.get("id")) || !strict_eq(source.get("revision"), reference.get("revision")) {
         return fail(format!("{label} legacy goal source does not match its change"));
     }
@@ -452,20 +452,20 @@ fn session_reference_source(source: &Object, label: &str, version: u32) -> Check
         non_empty(reference.get("sessionId"), &format!("{member_label} sessionId"))?;
         string_value(reference.get("label"), &format!("{member_label} label"))?;
         if reference.get("capturedThroughSeq") != Some(&Value::Null) {
-            count(reference.get("capturedThroughSeq"), &format!("{member_label} capturedThroughSeq"))?;
+            count(reference.get("capturedThroughSeq"), format!("{member_label} capturedThroughSeq"))?;
         }
         if reference.contains_key("capturedFormatVersion") {
-            let captured = count(reference.get("capturedFormatVersion"), &format!("{member_label} capturedFormatVersion"))?;
+            let captured = count(reference.get("capturedFormatVersion"), format!("{member_label} capturedFormatVersion"))?;
             if captured < 1 || captured > u64::from(version) {
                 return fail(format!("{member_label} capturedFormatVersion must be between 1 and {version}"));
             }
         }
         boolean(reference.get("compacted"), &format!("{member_label} compacted"))?;
-        let original = count(reference.get("originalMessages"), &format!("{member_label} originalMessages"))?;
-        let retained = count(reference.get("retainedMessages"), &format!("{member_label} retainedMessages"))?;
-        let omitted = count(reference.get("omittedMessages"), &format!("{member_label} omittedMessages"))?;
-        let omitted_bytes = count(reference.get("omittedBytes"), &format!("{member_label} omittedBytes"))?;
-        let input_index = count(reference.get("inputIndex"), &format!("{member_label} inputIndex"))?;
+        let original = count(reference.get("originalMessages"), format!("{member_label} originalMessages"))?;
+        let retained = count(reference.get("retainedMessages"), format!("{member_label} retainedMessages"))?;
+        let omitted = count(reference.get("omittedMessages"), format!("{member_label} omittedMessages"))?;
+        let omitted_bytes = count(reference.get("omittedBytes"), format!("{member_label} omittedBytes"))?;
+        let input_index = count(reference.get("inputIndex"), format!("{member_label} inputIndex"))?;
         boolean(reference.get("truncated"), &format!("{member_label} truncated"))?;
         if retained > original || omitted != original - retained {
             return fail(format!("{member_label} message counts are inconsistent"));
@@ -492,7 +492,7 @@ fn session_reference_source(source: &Object, label: &str, version: u32) -> Check
 
 fn stream_chunk(value: Option<&Value>, label: &str) -> Check {
     let chunk = record(value, label)?;
-    let index = || count(chunk.get("index"), &format!("{label} index")).map(|_| ());
+    let index = || count(chunk.get("index"), format!("{label} index")).map(|_| ());
     match string(chunk.get("type")) {
         Some("block-start") => {
             keys(chunk, &["type", "index", "blockType"], &[], label)?;
@@ -611,7 +611,7 @@ fn request_header(value: Option<&Value>, label: &str) -> Check {
             let schema = exact(Some(member), member_label, &["name", "description", "parameters"], &[])?;
             non_empty(schema.get("name"), &format!("{member_label} name"))?;
             string_value(schema.get("description"), &format!("{member_label} description"))?;
-            record(schema.get("parameters"), &format!("{member_label} parameters")).map(|_| ())
+            record(schema.get("parameters"), format!("{member_label} parameters")).map(|_| ())
         })?;
     }
     Ok(())
@@ -625,7 +625,7 @@ fn shadowed(data: &Object, event_seq: u64, label: &str) -> Check {
     if seqs.first() != Some(&start) || seqs.last() != Some(&end) {
         return fail(format!("{label} shadowedRange must match shadowedSeqs endpoints"));
     }
-    count(data.get("shadowedTokenCount"), &format!("{label} shadowedTokenCount")).map(|_| ())
+    count(data.get("shadowedTokenCount"), format!("{label} shadowedTokenCount")).map(|_| ())
 }
 
 fn goal_change(data: &Object, label: &str) -> Check {
@@ -638,7 +638,7 @@ fn goal_change(data: &Object, label: &str) -> Check {
         let reference = exact(data.get("cleared"), &cleared_label, &["id", "revision"], &[])?;
         non_empty(reference.get("id"), &format!("{cleared_label} id"))?;
         positive(reference.get("revision"), &format!("{cleared_label} revision"))?;
-        return count(data.get("clearedAt"), &format!("{label} clearedAt")).map(|_| ());
+        return count(data.get("clearedAt"), format!("{label} clearedAt")).map(|_| ());
     }
     keys(data, &["kind", "version", "operation", "goal", "roundsStarted", "createdAt", "updatedAt"], &[], &data_label)?;
     literal(data.get("operation"), &["create", "edit", "pause", "resume", "complete", "block"], &format!("{label} operation"))?;
@@ -657,7 +657,7 @@ fn goal_change(data: &Object, label: &str) -> Check {
         return fail(format!("{goal_label} blockedReason requires blocked phase"));
     }
     for key in ["roundsStarted", "createdAt", "updatedAt"] {
-        count(data.get(key), &format!("{label} {key}"))?;
+        count(data.get(key), format!("{label} {key}"))?;
     }
     Ok(())
 }
@@ -929,7 +929,7 @@ pub fn assert_released_surface_metadata(event: &Object, seq: u64, event_type: &s
         let Some(members) = sources.as_array() else { return fail(format!("{event_type} {seq} sourceEventSeqs must be an array")) };
         let mut seen = std::collections::HashSet::with_capacity(members.len());
         for member in members {
-            let current = count(Some(member), &format!("{event_type} {seq} sourceEventSeqs member"))?;
+            let current = count(Some(member), format!("{event_type} {seq} sourceEventSeqs member"))?;
             if current >= seq || !seen.insert(current) {
                 return fail(format!("{event_type} {seq} sourceEventSeqs must be unique earlier seqs"));
             }
@@ -947,8 +947,8 @@ pub fn assert_released_surface_metadata(event: &Object, seq: u64, event_type: &s
     if string(replacement.get("op")) != Some("replace") {
         return fail(format!("{label} must replace"));
     }
-    let start = count(replacement.get("start"), &format!("{event_type} {seq} surface start"))?;
-    let end = count(replacement.get("end"), &format!("{event_type} {seq} surface end"))?;
+    let start = count(replacement.get("start"), format!("{event_type} {seq} surface start"))?;
+    let end = count(replacement.get("end"), format!("{event_type} {seq} surface end"))?;
     if start >= seq || end >= seq {
         return fail(format!("{event_type} {seq} has an invalid surface replacement"));
     }
@@ -963,15 +963,15 @@ pub fn assert_released_surface_metadata(event: &Object, seq: u64, event_type: &s
 /// @returns `Ok`, or the first violation.
 pub fn assert_released_payload_semantics(event_type: &str, seq: u64, value: Option<&Value>, version: u32) -> Check {
     let label = format!("{event_type} {seq}");
-    let data = record(value, &format!("{label} data"))?;
+    let data = record(value, format!("{label} data"))?;
     let at = |key: &str| format!("{label} {key}");
     match event_type {
         "agent-preset/selected" => string_value(data.get("agentPreset"), &at("agentPreset")),
         "agent/inbox/spliced" => {
             literal(data.get("target"), &["next-turn", "next-step"], &at("target"))?;
-            count(data.get("start"), &at("start"))?;
+            count(data.get("start"), at("start"))?;
             if data.contains_key("removedCount") {
-                count(data.get("removedCount"), &at("removedCount"))?;
+                count(data.get("removedCount"), at("removedCount"))?;
             }
             let message_label = at("inserted message");
             each(data.get("inserted"), &at("inserted"), |member, _| message(Some(member), &message_label, version, Expected::User))?;
@@ -1043,7 +1043,7 @@ pub fn assert_released_payload_semantics(event_type: &str, seq: u64, value: Opti
                 non_empty(data.get("sourceCommandId"), &at("sourceCommandId"))?;
             }
             if data.get("turn") != Some(&Value::Null) {
-                count(data.get("turn"), &at("turn"))?;
+                count(data.get("turn"), at("turn"))?;
             }
             if data.contains_key("error") {
                 string_value(data.get("error"), &at("error"))?;
@@ -1064,7 +1064,7 @@ pub fn assert_released_payload_semantics(event_type: &str, seq: u64, value: Opti
             non_empty(data.get("provider"), &at("provider"))?;
             non_empty(data.get("model"), &at("model"))?;
             if data.contains_key("maxTokens") {
-                count(data.get("maxTokens"), &at("maxTokens"))?;
+                count(data.get("maxTokens"), at("maxTokens"))?;
             }
             if data.contains_key("usage") {
                 token_usage(data.get("usage"), &at("usage"))?;
@@ -1080,7 +1080,7 @@ pub fn assert_released_payload_semantics(event_type: &str, seq: u64, value: Opti
         "feedback/record" => non_empty(data.get("text"), &at("text")),
         "goal/change" => goal_change(data, &label),
         "hook/invoked" => {
-            count(data.get("turn"), &at("turn"))?;
+            count(data.get("turn"), at("turn"))?;
             non_empty(data.get("point"), &at("point"))?;
             literal(data.get("dialect"), &["claude-code", "codex"], &at("dialect"))?;
             if data.contains_key("matcher") {
@@ -1089,12 +1089,12 @@ pub fn assert_released_payload_semantics(event_type: &str, seq: u64, value: Opti
             non_empty(data.get("handlerId"), &at("handlerId"))
         }
         "hook/result" => {
-            count(data.get("turn"), &at("turn"))?;
+            count(data.get("turn"), at("turn"))?;
             for key in ["point", "handlerId", "decision"] {
                 non_empty(data.get(key), &at(key))?;
             }
             if data.contains_key("exitCode") {
-                safe_integer(data.get("exitCode"), &at("exitCode"))?;
+                safe_integer(data.get("exitCode"), at("exitCode"))?;
             }
             if data.contains_key("stderrSummary") {
                 string_value(data.get("stderrSummary"), &at("stderrSummary"))?;
@@ -1169,7 +1169,7 @@ pub fn assert_released_payload_semantics(event_type: &str, seq: u64, value: Opti
         "session-log-deepseek/delivery-accepted" => {
             let accepted = match data.get("sessionFormatVersion") {
                 None => 0,
-                version => count(version, &at("sessionFormatVersion"))?,
+                version => count(version, at("sessionFormatVersion"))?,
             };
             if accepted != u64::from(version) {
                 return Ok(());
@@ -1265,10 +1265,10 @@ pub fn assert_released_payload_semantics(event_type: &str, seq: u64, value: Opti
             Ok(())
         }
         "turn/end" => {
-            count(data.get("turn"), &at("turn"))?;
+            count(data.get("turn"), at("turn"))?;
             turn_end_reason(data.get("reason"), &at("reason"))
         }
-        "turn/start" => count(data.get("turn"), &at("turn")).map(|_| ()),
+        "turn/start" => count(data.get("turn"), at("turn")).map(|_| ()),
         "user/message" => message(value, &label, version, Expected::User),
         "web/deepseek-search-llm-request" => {
             non_empty(data.get("endpoint"), &at("endpoint"))?;
