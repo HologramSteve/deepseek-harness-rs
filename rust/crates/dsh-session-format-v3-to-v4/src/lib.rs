@@ -6,12 +6,13 @@
 //! Ported for current-generation reads: physical row admission (`codec.ts`, `developer.ts`,
 //! `message-sources.ts`, `retired-syntax.ts`, `system-message.ts`, `tool-role.ts`,
 //! `fork-result.ts`), and the generation-wide checks of `validation.ts` and `relationships.ts`
-//! (inherited cut, message sources, delivery markers, catalog facts, lifecycle). Not ported: the
-//! V3 → V4 migration (`migration.ts`, `sources.ts`, `content.ts`, `references.ts`,
-//! `extension-identities.ts`).
+//! (inherited cut, message sources, delivery markers, catalog facts, lifecycle). [`migration`]
+//! holds the V3 → V4 stage and [`facts`] the child catalog evidence it completes a parent
+//! catalog from.
 
 pub mod admission;
 pub mod developer;
+pub mod facts;
 pub mod migration;
 pub mod relationships;
 mod view;

@@ -13,8 +13,7 @@
 
 import { readFile, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { globSync } from 'node:fs'
-import { fixtureGlob, materialize, PARITY_VERSIONS, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
+import { fixtures as recordedFixtures, materialize, PARITY_VERSIONS, rustOutcome, typescriptOutcome, writeArtifact } from './parity-harness.ts'
 
 type Row = Record<string, unknown> & { type: string; seq: number; data?: unknown }
 type Json = Record<string, unknown>
@@ -527,7 +526,7 @@ if (scratchArg === undefined || binaryArg === undefined || !PARITY_VERSIONS.incl
 const version = Number(versionArg)
 const scratch = resolve(scratchArg)
 const repo = resolve(import.meta.dirname, '..', '..')
-const fixtures = globSync(fixtureGlob(version), { cwd: repo }).sort().slice(0, limitArg === 'all' ? undefined : Number(limitArg))
+const fixtures = recordedFixtures(repo, version).slice(0, limitArg === 'all' ? undefined : Number(limitArg))
 await rm(scratch, { recursive: true, force: true })
 const counts = new Map<string, { accepted: number; rejected: number }>()
 const mismatches: string[] = []

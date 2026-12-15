@@ -5,11 +5,12 @@
 //! admission (`assertV3RowAdmission`), canonical event validation (`assertV3Event`), and the V3
 //! decoder with its recovery policy over the released V2 row decoder, which also reads V2
 //! artifacts (`releasedV2SessionFormatCodec` of `session-format-v1-to-v2`). [`migration`] holds
-//! the V2 → V3 stage. V3 artifact restoration is not ported: V2 and V3 logs are read only to
-//! migrate them to V4.
+//! the V2 → V3 stage; [`restore`] holds the released V2 and V3 artifact restores that the
+//! historical catalog runs on a child artifact.
 
 pub use dsh_session_format::value;
 pub mod migration;
+pub mod restore;
 
 use dsh_session::format_error::SessionFormatError;
 use dsh_session_format_v0_to_v1::payload;
@@ -233,13 +234,23 @@ pub fn assert_v3_row_admission(row: &Value) -> Check {
 /// @param event - the logical event, `sourceEventSeqs` already decoded.
 /// @returns `Ok`, or the violation.
 pub fn assert_v3_event(event: &Object) -> Check {
+    assert_v3_event_known(event, &[])
+}
+
+/// `assertV3Event` with installed vocabulary: an event type in `known_event_types` is a
+/// log event, which admits only `ignorable` beyond the envelope.
+/// @param event - the logical event, `sourceEventSeqs` already decoded.
+/// @param known_event_types - event types understood by the installed Session package.
+/// @returns `Ok`, or the violation.
+pub fn assert_v3_event_known(event: &Object, known_event_types: &[&str]) -> Check {
     let event_type = string(event.get("type")).unwrap_or_default();
     let subject = format!("format v3 {} at seq {}", value::js_text(event.get("type")), value::js_text(event.get("seq")));
     let obsolete = matches!(event_type, "tool/code-dispatch-start" | "tool/code-dispatch");
     let known = !obsolete
         && (is_surface(event_type)
             || has_v2_disposition(event_type)
-            || matches!(event_type, "tool/ptc-dispatch-start" | "tool/ptc-dispatch" | "feedback/message-put" | "feedback/message-delete"));
+            || matches!(event_type, "tool/ptc-dispatch-start" | "tool/ptc-dispatch" | "feedback/message-put" | "feedback/message-delete")
+            || known_event_types.contains(&event_type));
     let surface_fields: &[&str] =
         if is_surface(event_type) || !known { &["ignorable", "surfaceOp", "sourceEventSeqs"] } else { &["ignorable"] };
     keys(event, &["type", "seq", "time", "data"], surface_fields, &subject)?;

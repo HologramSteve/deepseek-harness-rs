@@ -2,13 +2,12 @@
 //!
 //! Port of `ReleasedV3ToV4Stage` and its helpers in `packages/session/session-format-v3-to-v4`
 //! (`migration.ts`, `sources.ts`, `content.ts`, `extension-identities.ts`, `references.ts`,
-//! `tool-role.ts`, `facts.ts`, and the V3 branch of `validateDeliveryAccepted`). Events are
-//! `serde_json` values with `JSON.parse` member order; each JavaScript object spread becomes a clone
-//! whose replaced members keep their position.
-//!
-//! Historical child evidence is not ported: the stage completes the catalog only from the parent's
-//! own `subagent/catalog` events, so a caller must refuse a parent that has child artifacts.
+//! `tool-role.ts`, and the V3 branch of `validateDeliveryAccepted`). Events are `serde_json`
+//! values with `JSON.parse` member order; each JavaScript object spread becomes a clone whose
+//! replaced members keep their position. [`V3ToV4Stage::finish`] completes the catalog from the
+//! historical child evidence of [`crate::facts`].
 
+use crate::facts::{child_catalog_fact, ChildSource};
 use crate::SessionFormatError;
 use dsh_session_format_v2_to_v3::value::{self, count, fail, js_text, object, quoted, refuse, string, Check, Object};
 use dsh_session_format_v2_to_v3::ReleasedHeader;
@@ -16,7 +15,7 @@ use serde_json::Value;
 
 /// First-party event names understood by the released V3 reader, independent of the installed
 /// writer.
-const RELEASED_V3_EVENT_TYPES: [&str; 58] = [
+pub const RELEASED_V3_EVENT_TYPES: [&str; 58] = [
     "agent-preset/selected",
     "agent/inbox/spliced",
     "approval/asked",
@@ -388,7 +387,7 @@ fn lift_tool_result(event: Object) -> Check<Object> {
 }
 
 /// `catalogFact`: validate the historical fields used for catalog membership.
-fn catalog_fact<'a>(value: Option<&'a Value>, subject: &str) -> Check<&'a Object> {
+pub(crate) fn catalog_fact<'a>(value: Option<&'a Value>, subject: &str) -> Check<&'a Object> {
     let fact = object(value);
     let valid = fact.is_some_and(|fact| {
         let version = value::number(fact.get("version"));
@@ -444,6 +443,9 @@ pub struct V3ToV4Stage {
     step_open: bool,
     next_turn_spliced: bool,
     next_seq: u64,
+    /// Time of the latest source event, or the header's `createdAt`; generated catalog entries
+    /// carry it.
+    time: Value,
     foreign_delivery_seq: Option<u64>,
 }
 
@@ -465,6 +467,7 @@ impl V3ToV4Stage {
             step_open: false,
             next_turn_spliced: false,
             next_seq: 0,
+            time: header.fields.get("createdAt").cloned().unwrap_or(Value::Null),
             foreign_delivery_seq: None,
         }
     }
@@ -495,6 +498,7 @@ impl V3ToV4Stage {
         }
         let target_seq = self.next_seq;
         self.next_seq += 1;
+        self.time = event.get("time").cloned().unwrap_or(Value::Null);
         let data = data_object(&event);
         if kind == "session/end-seed" && data.is_some_and(|data| data.get("inherited") == Some(&Value::Bool(true))) {
             if !self.is_seeded {
@@ -648,22 +652,59 @@ impl V3ToV4Stage {
         Ok(event)
     }
 
-    /// Finish the stage.
+    /// Finish the stage: check the catalog and the delivery markers, then add a catalog entry
+    /// for each historical child the parent's catalog lacks.
+    /// @param children - the evidence of every child artifact whose header names this Session.
+    /// @param emit - the consumer of generated catalog events.
     /// @returns the target inherited event count, or the stage failure.
-    pub fn finish(&self) -> Check<u64> {
+    pub fn finish(&mut self, children: &[ChildSource], emit: &mut impl FnMut(Value)) -> Check<u64> {
         let cut = count(self.cut.map(Value::from).as_ref(), "V3 inherited event count")?;
         let source_cut = count(self.source_cut.map(Value::from).as_ref(), "V3 source inherited event count")?;
-        let mut ids: Vec<&str> = Vec::with_capacity(self.catalogs.len());
+        // Catalog payloads belong to this Session only after the final inherited cut.
+        let mut existing: Vec<Object> = Vec::with_capacity(self.catalogs.len());
         for data in &self.catalogs {
             let fact = catalog_fact(Some(data), "subagent/catalog")?;
             let id = string(fact.get("childId")).unwrap_or_default();
-            if ids.contains(&id) {
+            if existing.iter().any(|known| string(known.get("childId")) == Some(id)) {
                 return refuse(format!("duplicate catalog child {id}"));
             }
-            ids.push(id);
+            existing.push(fact.clone());
         }
         if self.foreign_delivery_seq.is_some_and(|seq| !self.has_parent || seq >= source_cut) {
             return fail("current-generation delivery marker names the wrong Session");
+        }
+        let mut candidates: Vec<&ChildSource> = children.iter().collect();
+        candidates.sort_by(|left, right| {
+            left.child_created_at.cmp(&right.child_created_at).then_with(|| left.child_id.encode_utf16().cmp(right.child_id.encode_utf16()))
+        });
+        for source in candidates {
+            let fact = child_catalog_fact(source)?;
+            if let Some(known) = existing.iter().find(|known| string(known.get("childId")) == Some(source.child_id.as_str())) {
+                let conflict = known.get("childCreatedAt").and_then(Value::as_f64) != Some(source.child_created_at as f64)
+                    || fact
+                        .as_ref()
+                        .is_some_and(|fact| ["mode", "label"].iter().any(|key| !value::strict_eq(known.get(*key), fact.get(*key))));
+                if conflict {
+                    return refuse(format!("{} conflicts with its parent catalog", source.subject()));
+                }
+                continue;
+            }
+            let entry = fact.unwrap_or_else(|| {
+                let mut entry = Object::new();
+                entry.insert("version".into(), Value::from(1));
+                entry.insert("childId".into(), Value::from(source.child_id.clone()));
+                entry.insert("childCreatedAt".into(), Value::from(source.child_created_at));
+                entry.insert("mode".into(), Value::from("unknown"));
+                entry
+            });
+            existing.push(entry.clone());
+            let mut event = Object::new();
+            event.insert("type".into(), Value::from("subagent/catalog"));
+            event.insert("seq".into(), Value::from(self.next_seq));
+            event.insert("time".into(), self.time.clone());
+            event.insert("data".into(), Value::Object(entry));
+            self.next_seq += 1;
+            emit(Value::Object(event));
         }
         Ok(cut)
     }
@@ -686,7 +727,7 @@ mod tests {
         for event in events {
             stage.transform_event(event.clone(), &mut |event| out.push(event))?;
         }
-        stage.finish()?;
+        stage.finish(&[], &mut |event| out.push(event))?;
         Ok(out)
     }
 

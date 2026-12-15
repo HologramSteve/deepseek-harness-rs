@@ -5,7 +5,8 @@
 
 import { execFileSync } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { globSync } from 'node:fs'
 import { zstdCompressSync } from 'node:zlib'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -146,12 +147,15 @@ function artifactStem(version: number): string {
 }
 
 /**
- * Recorded snapshot fixtures of one format version.
+ * Recorded snapshot fixtures of one format version, sorted: `session*.v<version>.jsonl`, or for
+ * v0 the unversioned `session.jsonl` and `session.<n>.jsonl`.
+ * @param repo - repository root.
  * @param version - the format version, 0 to 4.
- * @returns the glob that selects them under the repository root.
+ * @returns paths relative to `repo`.
  */
-export function fixtureGlob(version: number): string {
-  return `snapshots/**/${version === 0 ? 'session' : 'session*.v' + version}.jsonl`
+export function fixtures(repo: string, version: number): string[] {
+  const name = version === 0 ? /^session(\.\d+)?\.jsonl$/ : new RegExp(`^session.*\\.v${version}\\.jsonl$`)
+  return globSync('snapshots/**/session*.jsonl', { cwd: repo }).filter(path => name.test(basename(path))).sort()
 }
 
 /** Format versions the parity scripts accept as their version argument. */

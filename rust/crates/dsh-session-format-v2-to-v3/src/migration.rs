@@ -127,7 +127,7 @@ fn message_list_field(event_type: &str) -> Option<&'static str> {
 }
 
 /// `isRepairIdentity`: the canonical historical `TOOL_NOT_STARTED` repair message id.
-fn is_repair_identity(id: Option<&Value>, call_id: Option<&Value>) -> bool {
+pub(crate) fn is_repair_identity(id: Option<&Value>, call_id: Option<&Value>) -> bool {
     let (Some(call_id), Some(id)) = (string(call_id), string(id)) else { return false };
     let Some(suffix) = id.strip_prefix(&format!("interrupted-tool-result-{call_id}-")) else { return false };
     let canonical = suffix == "0"

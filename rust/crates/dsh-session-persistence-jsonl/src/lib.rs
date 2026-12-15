@@ -9,8 +9,10 @@
 //! truncates to. In a plaintext artifact the first undecodable row stops the committed prefix,
 //! and a later decodable `turn/end` row turns that recoverable tail into a read failure.
 //!
-//! A format v0, v1, v2, or v3 generation is migrated to v4 in memory ([`migrate`]); such a parent
-//! with child artifacts reports [`ReadError::MigrationNotPorted`].
+//! A format v0, v1, v2, or v3 generation is migrated to v4 in memory ([`migrate`]). Its parent
+//! catalog is completed from the stored child artifacts that name it: each child is restored by
+//! its own format's catalog, and a child that cannot be restored keeps an unavailable catalog
+//! entry and a warning on stderr.
 
 pub mod header;
 pub mod layout;
@@ -18,6 +20,7 @@ pub mod migrate;
 pub mod zstd_frames;
 
 use dsh_session::{SessionEvent, SessionHeader, KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION};
+use dsh_session_format_v3_to_v4::facts::{historical_child_catalog_source, ChildSource};
 use dsh_session_format_v3_to_v4::json::Js;
 use dsh_session_format_v3_to_v4::{assert_v4_row_admission, decode_seq_ranges, RowFields};
 use layout::{encode_segment, parse_generation_log_filename, JsonlCompression};
@@ -32,15 +35,6 @@ pub enum ReadError {
     Corrupt(String),
     /// The artifact uses a format this build cannot read.
     Unsupported(String),
-    /// The newest generation predates the current format and needs a migration this port lacks.
-    MigrationNotPorted {
-        /// Path of the newest generation.
-        path: PathBuf,
-        /// Its format version.
-        version: u64,
-        /// The part of the migration this port lacks.
-        missing: &'static str,
-    },
     /// No generation exists for the Session id.
     NotFound(String),
     /// Filesystem failure.
@@ -51,13 +45,6 @@ impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Corrupt(message) | Self::Unsupported(message) => f.write_str(message),
-            Self::MigrationNotPorted { path, version, missing } => {
-                write!(
-                    f,
-                    "{} is format v{version}; migrating it to v{SESSION_FORMAT_VERSION} needs {missing}, which is not ported to Rust yet",
-                    path.display()
-                )
-            }
             Self::NotFound(id) => write!(f, "no JSONL session \"{id}\" exists"),
             Self::Io(error) => write!(f, "{error}"),
         }
@@ -395,6 +382,14 @@ pub struct JsonlReader {
     compression: JsonlCompression,
 }
 
+/// Why a child artifact contributes no catalog evidence.
+enum ChildFailure {
+    /// The child cannot be restored or interpreted; the parent keeps an unavailable fact.
+    Unavailable(String),
+    /// The child's restored header no longer names the parent the listing found.
+    Changed,
+}
+
 /// The newest canonical generation of one Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedGeneration {
@@ -464,13 +459,15 @@ impl JsonlReader {
         Ok(matches.pop())
     }
 
-    /// Whether any stored artifact names `id` as the parent of a subagent child.
-    fn has_child_artifacts(&self, id: &str) -> Result<bool, ReadError> {
+    /// Every stored generation whose header names `id` as the parent of a subagent child.
+    /// @returns the newest generation of each child, sorted by path.
+    fn child_artifacts(&self, id: &str) -> Result<Vec<ResolvedGeneration>, ReadError> {
         let projects = match std::fs::read_dir(&self.root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
+        let mut children = Vec::new();
         for project in projects {
             let project = project?;
             if !project.file_type()?.is_dir() {
@@ -486,11 +483,100 @@ impl JsonlReader {
                 let child = header.get("origin").and_then(serde_json::Value::as_str) == Some("subagent")
                     && header.get("parentSession").and_then(serde_json::Value::as_str) == Some(id);
                 if child {
-                    return Ok(true);
+                    children.push(found);
                 }
             }
         }
-        Ok(false)
+        children.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(children)
+    }
+
+    /// `prepareCatalogFacts`: the catalog evidence of each child artifact of `id`. A child that
+    /// cannot be restored, or whose descriptor cannot be interpreted, contributes an unavailable
+    /// fact and a warning; a child whose restored header no longer names this parent fails the
+    /// read.
+    /// @param id - the parent Session id.
+    /// @returns the facts and the warnings to report.
+    fn catalog_facts(&self, id: &str) -> Result<(Vec<ChildSource>, Vec<String>), ReadError> {
+        let mut facts = Vec::new();
+        let mut warnings = Vec::new();
+        for child in self.child_artifacts(id)? {
+            let path = child.path.display().to_string();
+            let Some(listed) = self.header_value(&child.path) else { continue };
+            let child_id = listed.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+            let child_created_at = listed.get("createdAt").and_then(serde_json::Value::as_u64).unwrap_or_default();
+            let restored = self.restore_child(&child).and_then(|(header, descriptors)| {
+                let names_parent = header.get("origin").and_then(serde_json::Value::as_str) == Some("subagent")
+                    && header.get("parentSession").and_then(serde_json::Value::as_str) == Some(id)
+                    && header.get("id").and_then(serde_json::Value::as_str) == Some(child_id.as_str());
+                if !names_parent {
+                    return Err(ChildFailure::Changed);
+                }
+                historical_child_catalog_source(&header, &descriptors, &path).map_err(|error| ChildFailure::Unavailable(error.to_string()))
+            });
+            match restored {
+                Ok(source) => facts.push(source),
+                Err(ChildFailure::Changed) => {
+                    return Err(ReadError::Corrupt(format!("historical session generation changed during migration: \"{path}\"")));
+                }
+                Err(ChildFailure::Unavailable(error)) => {
+                    warnings.push(format!("session \"{id}\" catalog retained a child with unknown descriptor (raw log: {path}): {error}"));
+                    facts.push(ChildSource::unavailable(child_id, child_created_at, path));
+                }
+            }
+        }
+        Ok((facts, warnings))
+    }
+
+    /// Restore one child artifact the way its format's catalog does: V0–V3 through the historical
+    /// V3 restore, V4 through the current reader.
+    /// @returns the restored header fields and the payloads of the `subagent/descriptor` events
+    ///   after the inherited cut.
+    fn restore_child(
+        &self,
+        child: &ResolvedGeneration,
+    ) -> Result<(serde_json::Map<String, serde_json::Value>, Vec<serde_json::Value>), ChildFailure> {
+        let unavailable = |error: ReadError| ChildFailure::Unavailable(error.to_string());
+        let bytes = std::fs::read(&child.path).map_err(|error| unavailable(error.into()))?;
+        let zstd = self.compression == JsonlCompression::Zstd;
+        if child.version <= 3 {
+            let artifact = migrate::read_historical_v3(&bytes, zstd, child.version as u32).map_err(unavailable)?;
+            let descriptors = artifact
+                .events
+                .into_iter()
+                .enumerate()
+                .filter(|(seq, event)| {
+                    *seq as u64 >= artifact.inherited_event_count
+                        && event.get("type").and_then(serde_json::Value::as_str) == Some("subagent/descriptor")
+                })
+                .map(|(_, mut event)| event.get_mut("data").map(serde_json::Value::take).unwrap_or_default())
+                .collect();
+            return Ok((artifact.header, descriptors));
+        }
+        let log =
+            if zstd { read_zstd(&bytes, Recovery::Recoverable) } else { read_plain(bytes, Recovery::Recoverable) }.map_err(unavailable)?;
+        let header = self.header_value(&child.path).and_then(|value| value.as_object().cloned()).unwrap_or_default();
+        let cut = log
+            .events()
+            .filter(|event| {
+                event.event_type == "session/end-seed"
+                    && event
+                        .data
+                        .and_then(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+                        .and_then(|data| data.get("inherited").cloned())
+                        == Some(serde_json::Value::Bool(true))
+            })
+            .map(|event| event.seq)
+            .last()
+            .unwrap_or(0);
+        let mut descriptors = Vec::new();
+        for event in log.events().filter(|event| event.seq >= cut && event.event_type == "subagent/descriptor") {
+            descriptors.push(match event.data {
+                Some(text) => serde_json::from_str(text).map_err(|error| ChildFailure::Unavailable(error.to_string()))?,
+                None => serde_json::Value::Null,
+            });
+        }
+        Ok((header, descriptors))
     }
 
     /// The parsed header line of an artifact, or `None` when it cannot be read.
@@ -531,11 +617,11 @@ impl JsonlReader {
                     )),
                     other => other,
                 })?;
-                if self.has_child_artifacts(id)? {
-                    let missing = "catalog completion from child artifacts";
-                    return Err(ReadError::MigrationNotPorted { path: found.path, version: found.version, missing });
+                let (children, warnings) = self.catalog_facts(id)?;
+                for warning in &warnings {
+                    eprintln!("dsh-session-persistence-jsonl: {warning}");
                 }
-                migrate::read_migrating(&bytes, zstd, version as u32).map_err(|error| match error {
+                migrate::read_migrating(&bytes, zstd, version as u32, &children).map_err(|error| match error {
                     ReadError::Unsupported(detail) => ReadError::Unsupported(format!(
                         "{detail}; source v{version} artifact remains unchanged (raw log: {})",
                         found.path.display()
